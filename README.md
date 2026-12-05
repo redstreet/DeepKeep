@@ -94,8 +94,9 @@ Takeout Google Photos tree in place. The Android tree is read-only input.
 4. Remove standalone `.MP` files that exactly match the tail of their companion
    `.MP.jpg`. The report lists unmatched `.MP` files.
 5. Replace a unique same-name Takeout file only when the Android file is larger
-   and both have matching EXIF `CreateDate` values, including recorded subseconds
-   and offsets. This uses file size as a proxy for resolution and requires
+   and both have matching creation dates. Photos use EXIF `CreateDate`, including
+   recorded subseconds and offsets. Videos use QuickTime `CreateDate`. This uses
+   file size as a proxy for resolution and requires
    `exiftool` for larger candidates. Copy Android-only media into the Google
    Photos root and report additions, ambiguous names, and skipped replacements.
    This stage uses metadata and staged file sizes to check copies without hashing.

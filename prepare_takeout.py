@@ -179,24 +179,29 @@ def in_year_folder(path: Path, root: Path) -> bool:
 def read_create_dates(paths: list[Path]) -> dict[Path, tuple[str, str, str]]:
     try:
         result = subprocess.run(
-            ["exiftool", "-j", "-EXIF:CreateDate", "-EXIF:SubSecTimeDigitized",
-             "-EXIF:OffsetTimeDigitized", *map(str, paths)],
+            ["exiftool", "-j", "-G1", "-EXIF:CreateDate", "-EXIF:SubSecTimeDigitized",
+             "-EXIF:OffsetTimeDigitized", "-QuickTime:CreateDate", *map(str, paths)],
             capture_output=True, text=True, check=False,
         )
         records = json.loads(result.stdout)
     except FileNotFoundError as exc:
-        raise click.ClickException("ExifTool is required to compare same-name photos") from exc
+        raise click.ClickException("ExifTool is required to compare creation dates") from exc
     except ValueError as exc:
-        raise click.ClickException("could not read EXIF creation dates") from exc
+        raise click.ClickException("could not read creation dates") from exc
     dates = {}
     for record in records:
-        stamp = record.get("CreateDate")
+        path = Path(record["SourceFile"])
+        if path.suffix.lower() in MEDIA - PHOTOS:
+            stamp = record.get("QuickTime:CreateDate")
+            subsecond, offset = "", ""
+        else:
+            stamp = record.get("ExifIFD:CreateDate")
+            subsecond = str(record.get("ExifIFD:SubSecTimeDigitized", ""))
+            offset = str(record.get("ExifIFD:OffsetTimeDigitized", ""))
         if "Error" not in record and isinstance(stamp, str) and re.fullmatch(
             r"[1-9]\d{3}:(?:0[1-9]|1[0-2]):(?:0[1-9]|[12]\d|3[01]) \d{2}:\d{2}:\d{2}", stamp
         ):
-            dates[Path(record["SourceFile"])] = (
-                stamp, str(record.get("SubSecTimeDigitized", "")), str(record.get("OffsetTimeDigitized", "")),
-            )
+            dates[path] = (stamp, subsecond, offset)
     return dates
 
 
@@ -341,13 +346,14 @@ def plan_changes(root: Path, phone: Path, console: Console | None = None,
                     origin = f"Android/{source.relative_to(phone)}"
                     if old is not None:
                         check_state(target, old)
+                        tag = "EXIF CreateDate" if target.suffix.lower() in PHOTOS else "QuickTime CreateDate"
                         if target not in dates or source not in dates:
-                            actions.append(Action("SKIP", target, "missing or unreadable EXIF CreateDate"))
+                            actions.append(Action("SKIP", target, f"missing or unreadable {tag}"))
                             continue
                         if dates[target] != dates[source]:
-                            actions.append(Action("SKIP", target, "EXIF CreateDate differs"))
+                            actions.append(Action("SKIP", target, f"{tag} differs"))
                             continue
-                        reason = f"larger copy from {origin} with matching EXIF CreateDate"
+                        reason = f"larger copy from {origin} with matching {tag}"
                     else:
                         reason = f"new media from {origin}"
                     actions.append(Action("REPLACE" if old is not None else "ADD", target, reason,

@@ -325,16 +325,35 @@ def test_read_create_dates_uses_exif_tags(roots, monkeypatch):
     first, missing = takeout / "a.jpg", takeout / "b.jpg"
 
     def read(args, **kwargs):
-        assert args == ["exiftool", "-j", "-EXIF:CreateDate", "-EXIF:SubSecTimeDigitized",
-                        "-EXIF:OffsetTimeDigitized", str(first), str(missing)]
+        assert args == ["exiftool", "-j", "-G1", "-EXIF:CreateDate", "-EXIF:SubSecTimeDigitized",
+                        "-EXIF:OffsetTimeDigitized", "-QuickTime:CreateDate", str(first), str(missing)]
         return prep.subprocess.CompletedProcess(args, 0, json.dumps([
-            {"SourceFile": str(first), "CreateDate": "2026:04:01 12:00:00",
-             "SubSecTimeDigitized": "01", "OffsetTimeDigitized": "-07:00"},
-            {"SourceFile": str(missing), "DateTimeOriginal": "2026:04:01 12:00:00"},
+            {"SourceFile": str(first), "ExifIFD:CreateDate": "2026:04:01 12:00:00",
+             "ExifIFD:SubSecTimeDigitized": "01", "ExifIFD:OffsetTimeDigitized": "-07:00"},
+            {"SourceFile": str(missing), "QuickTime:CreateDate": "2026:04:01 12:00:00"},
         ]), "")
 
     monkeypatch.setattr(prep.subprocess, "run", read)
     assert prep.read_create_dates([first, missing]) == {first: ("2026:04:01 12:00:00", "01", "-07:00")}
+
+
+def test_android_replaces_mp4_with_matching_quicktime_date(roots, monkeypatch):
+    takeout, phone = roots
+    target = put(takeout, "Photos from 2026/video.mp4", b"small")
+    source = put(phone, "video.mp4", b"larger video")
+
+    def read(args, **kwargs):
+        records = [
+            {"SourceFile": str(path), "QuickTime:CreateDate": "2026:06:23 18:16:17"}
+            for path in (target, source)
+        ]
+        return prep.subprocess.CompletedProcess(args, 0, json.dumps(records), "")
+
+    monkeypatch.setattr(prep.subprocess, "run", read)
+    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--skip", "1,2,3,4,6", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "matching QuickTime CreateDate" in result.stdout
+    assert target.read_bytes() == source.read_bytes() == b"larger video"
 
 
 def test_hash_progress_renders_in_terminal(tmp_path):
