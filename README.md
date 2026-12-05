@@ -1,22 +1,47 @@
 # DeepKeep
 
 DeepKeep is a simple, single-script, archival backup system for photos and
-videos. It dedupes, encrypts, and spilts files for backup to the cloud.
+videos. It dedupes files and groups them into encrypted packs for archival storage.
 
-My primary goal was to use it to encrypt and backup photos/videos to Amazon S3 Glacier
-Deep Archive, which the script supports via AWS CLI.
+My primary goal was to use it to dedupe, encrypt, and backup photos/videos to Amazon S3
+Glacier Deep Archive, which the script supports via AWS CLI.
 
-The primary design goal is to keep the output format so simple that if this script were
-to disappear or be rendered unusable, it would take you virtually no more than a couple
-basic unix tools (`tar` and `age` for encryption) to restore your backups. 
+A fundamental design goal is to keep the output format so simple that if this script
+were to disappear or be rendered unusable, it would take you virtually no more than a
+couple basic unix tools (`tar`, and `age` for encryption) to restore your backups.
 
-DeepKeep:
-- scans a source directory in deterministic order
-- deduplicates at the file level by SHA-256
-- packs new files into tar archives
-- encrypts them with `age` using `age-plugin-batchpass`
-- stores them in either a local filesystem backend or S3
-- keeps a local SQLite catalog for fast browsing and restore
+## Features
+
+- **Whole-file deduplication.** Scans files in a deterministic order and stores
+  each unique SHA-256 once. The catalog tracks distinct paths with the same content.
+- **Efficient pack uploads.** Groups new files into tar packs with a configurable
+  target size, cutting per-object upload overhead. Files stay whole, so large files
+  can push a pack past its target.
+- **Portable encrypted archives.** Packs are standard tar archives encrypted with
+  `age` using a passphrase from `pass` via `age-plugin-batchpass`. Each pack includes
+  a `MANIFEST.json` with paths, sizes, timestamps, and checksums.
+- **Local catalog and backend recovery.** A SQLite catalog, gzip-compressed at rest,
+  tracks files, packs, backup runs, and version history. Browse it in tables or
+  plaintext. Successful backups upload an encrypted latest copy and add a historical
+  snapshot at most once a week. `upload-catalog` can refresh the backend copy independently.
+  `rebuild-catalog` reconstructs the stored-file index from readable pack manifests.
+  Catalog snapshots preserve run history, file versions, and deduplicated path aliases.
+- **Resumable backups.** Rerunning an interrupted backup retries uploads for locally
+  staged encrypted packs and commits packs already marked as uploaded. Committed
+  content is deduplicated on the next scan.
+- **Local or S3 storage.** Use a filesystem directory or S3 via the AWS CLI, including
+  Glacier Deep Archive. Each catalog is bound to one backend configuration for backup writes.
+- **Selective and historical restores.** Restore by path prefix, across the full catalog,
+  or as of a backup run. Restores preserve modification times where possible and skip
+  existing files by default. Duplicate paths can be hardlinked on Linux and become
+  pointer files on Windows.
+- **Glacier retrieval.** Restore requests default to Bulk and keep restored copies
+  available for five days. Both settings are configurable. Rerun the same command
+  to check pending packs and download those that are ready. See the [restore guide](docs/RESTORE.md).
+- **Verification and dry runs.** Backups run a quick SQLite check. `verify-catalog`
+  and `verify-pack` provide on-demand catalog and checksum checks. `backup --dry-run`
+  reports estimated files, bytes, and packs without writing to the archive. Backup
+  and restore show progress and timing.
 
 ## Prerequisites
 
