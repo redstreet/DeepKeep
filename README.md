@@ -94,7 +94,9 @@ Takeout Google Photos tree in place. The Android tree is read-only input.
    addition. Ambiguous filenames are reported and left alone.
 
 The command removes empty album directories and lists those that still contain
-files. It requires Python and Click.
+files. It requires Python, Click, and Rich. Progress goes to stderr, with
+live counters in a terminal and plain stage messages when redirected. The
+action report stays on stdout.
 
 ## Running Tests
 

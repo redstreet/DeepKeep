@@ -1,3 +1,5 @@
+import hashlib
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -48,7 +50,7 @@ def test_four_passes_preview_and_apply(roots):
 
     preview = runner.invoke(prep.main, args)
     assert preview.exit_code == 0, preview.output
-    lines = preview.output
+    lines = preview.stdout
     assert lines.index("REMOVE Album/photo.jpg.json") < lines.index("REMOVE Album/nested/photo.jpg")
     assert lines.index("RMDIR Album (") < lines.index("REMOVE Motion album/motion.MP (")
     assert "exact tail match in Photos from 2026/motion.MP.jpg" in lines
@@ -61,7 +63,7 @@ def test_four_passes_preview_and_apply(roots):
 
     result = runner.invoke(prep.main, [*args, "--apply"])
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines()[1:] == preview.output.splitlines()[1:]
+    assert result.stdout.splitlines()[1:] == preview.stdout.splitlines()[1:]
     assert inventory(root) == {
         Path("Photos from 2026/photo.jpg"): b"original resolution",
         Path("Photos from 2026/motion.MP.jpg"): b"jpeg embedded",
@@ -131,3 +133,52 @@ def test_failed_android_copy_preserves_takeout(roots, monkeypatch):
     assert target.read_bytes() == b"takeout"
     assert source.read_bytes() == b"phone"
     assert list(target.parent.iterdir()) == [target]
+
+
+def test_status_precedes_hashing_and_apply(roots, monkeypatch):
+    takeout, phone = roots
+    put(takeout, "Photos from 2026/photo.jpg", b"takeout")
+    put(phone, "DCIM/photo.jpg", b"phone")
+    digest, apply_action = prep.digest_file, prep.apply_action
+    messages = []
+    console_print = prep.Console.print
+
+    def record_status(console, title, **kwargs):
+        messages.append(title)
+        return console_print(console, title, **kwargs)
+
+    def checked_digest(path, advance=None):
+        title = "Hashing Android originals" if path.is_relative_to(phone) else "Hashing Takeout media"
+        assert any(title in message for message in messages)
+        return digest(path, advance)
+
+    def checked_apply(action):
+        assert any("Applying 4. Copy Android originals" in message for message in messages)
+        return apply_action(action)
+
+    monkeypatch.setattr(prep.Console, "print", record_status)
+    monkeypatch.setattr(prep, "digest_file", checked_digest)
+    monkeypatch.setattr(prep, "apply_action", checked_apply)
+    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "REPLACE Photos from 2026/photo.jpg" in result.stdout
+    assert "Hashing" not in result.stdout
+    assert "Scanning Takeout directories" in result.stderr
+    assert "\x1b" not in result.stderr
+
+
+def test_hash_progress_updates_for_each_chunk(tmp_path):
+    data = b"x" * (2 * 1024 * 1024 + 1)
+    path = put(tmp_path, "large.mp4", data)
+    chunks = []
+    assert prep.digest_file(path, chunks.append) == hashlib.sha256(data).hexdigest()
+    assert chunks == [1024 * 1024, 1024 * 1024, 1]
+
+
+def test_hash_progress_renders_in_terminal(tmp_path):
+    output = StringIO()
+    console = prep.Console(file=output, force_terminal=True, width=100)
+    path = put(tmp_path, "example.mp4", b"x" * 1024)
+    assert prep.hash_files([path], console, "Hashing media") == {path: prep.digest_file(path)}
+    assert "Hashing media" in output.getvalue()
+    assert "\x1b" in output.getvalue()
