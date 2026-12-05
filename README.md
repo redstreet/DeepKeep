@@ -71,6 +71,31 @@ For command config selection:
 
 If neither is set, DeepKeep defaults to `deepkeep.yaml` in the current directory.
 
+## Preparing Google Photos Takeout
+
+`prepare_takeout.py` is a separate Click command. Install `click` and make
+`ffmpeg` and `ffprobe` available on your PATH.
+
+```bash
+python prepare_takeout.py /path/to/Takeout /path/to/Android /path/to/upload --dry-run
+python prepare_takeout.py /path/to/Takeout /path/to/Android /path/to/upload
+```
+
+Use a new output directory outside both input trees. The command copies the
+prepared dataset and leaves both inputs untouched.
+
+- SHA-256 duplicates favor `Photos from YYYY` folders. Files found only in albums
+  move to `Unsorted` in the output, and JSON sidecars go to `Takeout metadata`.
+- A standalone `.MP` is omitted when it exactly matches the end of its companion
+  `.MP.jpg`. The output keeps the JPEG and its embedded video intact.
+- Phone substitutions require a matching filename stem, higher resolution,
+  compatible dimensions, and close agreement between decoded images or sampled
+  video frames. Videos also require matching duration within a small tolerance
+  and matching decoded audio when present. Ambiguous matches and protected Motion
+  Photo JPEGs stay as exported.
+- Review the JSON from `--dry-run` or `preparation-report.json` in the output for
+  duplicate paths, omitted motion videos, and phone substitutions.
+
 ## Running Tests
 
 From the repository root, use Python 3.12 or later.
@@ -84,6 +109,7 @@ python -m pytest -q
 
 The suite substitutes local test doubles for encryption and AWS calls. You can
 run it without AWS credentials, `age`, or `pass`.
+The Takeout media matcher test runs when `ffmpeg` and `ffprobe` are available.
 
 ## Encryption Setup
 
