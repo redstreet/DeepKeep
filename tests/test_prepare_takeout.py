@@ -1,4 +1,5 @@
 import hashlib
+import json
 from io import StringIO
 from pathlib import Path
 
@@ -78,7 +79,8 @@ def test_four_passes_preview_and_apply(roots):
     assert not any(f"  {verb} " in repeat.output for verb in ("ADD", "REPLACE", "REMOVE", "RMDIR"))
 
 
-def test_reports_ambiguous_names_and_ignores_symlinks(roots):
+def test_reports_ambiguous_names_and_ignores_symlinks(roots, monkeypatch):
+    monkeypatch.setattr(prep, "read_create_dates", lambda paths: {})
     takeout, phone = roots
     first = put(takeout, "Photos from 2026/photo.jpg", b"first")
     second = put(takeout, "Album/photo.jpg", b"second")
@@ -153,7 +155,7 @@ def test_status_precedes_hashing_and_apply(roots, monkeypatch):
         return digest(path, advance)
 
     def checked_apply(action):
-        assert any("Applying 4. Copy Android originals" in message for message in messages)
+        assert any("Applying 5. Copy Android originals" in message for message in messages)
         return apply_action(action)
 
     monkeypatch.setattr(prep.Console, "print", record_status)
@@ -173,6 +175,54 @@ def test_hash_progress_updates_for_each_chunk(tmp_path):
     chunks = []
     assert prep.digest_file(path, chunks.append) == hashlib.sha256(data).hexdigest()
     assert chunks == [1024 * 1024, 1024 * 1024, 1]
+
+
+@pytest.mark.parametrize("other_date,other_data,removed", [
+    (("2026:04:01 12:00:00", "01", "-07:00"), b"larger image", True),
+    (("2026:04:01 12:00:00", "02", "-07:00"), b"larger image", False),
+    (None, b"larger image", False),
+    (("2026:04:01 12:00:00", "01", "-07:00"), b"same!", False),
+])
+def test_same_name_exif_dedupe(roots, monkeypatch, other_date, other_data, removed):
+    takeout, phone = roots
+    small = put(takeout, "Photos from 2026/photo.jpg", b"small")
+    other = put(takeout, "Album/photo.jpg", other_data)
+    dates = {small: ("2026:04:01 12:00:00", "01", "-07:00")}
+    if other_date:
+        dates[other] = other_date
+    monkeypatch.setattr(prep, "read_create_dates", lambda paths: {p: dates[p] for p in paths if p in dates})
+    runner = CliRunner()
+    args = [str(takeout), str(phone)]
+    preview = runner.invoke(prep.main, args)
+    assert preview.exit_code == 0, preview.output
+    assert ("same filename and EXIF CreateDate" in preview.stdout) == removed
+    assert small.exists()
+    assert preview.stdout.index("Deduplicate album media") < preview.stdout.index("by EXIF date")
+    assert preview.stdout.index("by EXIF date") < preview.stdout.index("Remove embedded motion videos")
+    applied = runner.invoke(prep.main, [*args, "--apply"])
+    assert applied.exit_code == 0, applied.output
+    assert small.exists() != removed
+    assert other.read_bytes() == other_data
+    repeated = runner.invoke(prep.main, [*args, "--apply"])
+    assert repeated.exit_code == 0, repeated.output
+    assert "  REMOVE " not in repeated.stdout
+
+
+def test_read_create_dates_uses_exif_tags(roots, monkeypatch):
+    takeout, _ = roots
+    first, missing = takeout / "a.jpg", takeout / "b.jpg"
+
+    def read(args, **kwargs):
+        assert args == ["exiftool", "-j", "-EXIF:CreateDate", "-EXIF:SubSecTimeDigitized",
+                        "-EXIF:OffsetTimeDigitized", str(first), str(missing)]
+        return prep.subprocess.CompletedProcess(args, 0, json.dumps([
+            {"SourceFile": str(first), "CreateDate": "2026:04:01 12:00:00",
+             "SubSecTimeDigitized": "01", "OffsetTimeDigitized": "-07:00"},
+            {"SourceFile": str(missing), "DateTimeOriginal": "2026:04:01 12:00:00"},
+        ]), "")
+
+    monkeypatch.setattr(prep.subprocess, "run", read)
+    assert prep.read_create_dates([first, missing]) == {first: ("2026:04:01 12:00:00", "01", "-07:00")}
 
 
 def test_hash_progress_renders_in_terminal(tmp_path):

@@ -87,9 +87,13 @@ Takeout Google Photos tree in place. The Android tree is read-only input.
    Takeout ZIPs if you want to preserve the exported metadata.
 2. Remove SHA-256 duplicates from albums, preferring `Photos from YYYY` copies.
    Unique album files stay in place.
-3. Remove standalone `.MP` files that exactly match the tail of their companion
+3. For photos with the same exact filename and EXIF `CreateDate`, remove smaller
+   copies. Matching also checks subseconds and timezone offsets when recorded.
+   Photos with missing dates or tied sizes are kept. This step uses `exiftool`
+   when same-name photos remain after SHA-256 deduplication.
+4. Remove standalone `.MP` files that exactly match the tail of their companion
    `.MP.jpg`. The report lists unmatched `.MP` files.
-4. Replace Takeout media with Android media of the same filename, including the
+5. Replace Takeout media with Android media of the same filename, including the
    extension. Copy Android-only media into the Google Photos root and list each
    addition. Ambiguous filenames are reported and left alone.
 
@@ -97,6 +101,11 @@ The command removes empty album directories and lists those that still contain
 files. It requires Python, Click, and Rich. Progress goes to stderr, with
 live counters in a terminal and plain stage messages when redirected. The
 action report stays on stdout.
+
+Use an existing empty directory outside Takeout as the Android argument to run
+the cleanup passes alone. You can rerun preview or apply. Each run plans from the
+current files, so Android additions can become eligible for cleanup on a later
+run.
 
 ## Running Tests
 

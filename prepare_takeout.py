@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable
@@ -23,9 +25,12 @@ from rich.progress import (
 
 YEAR = re.compile(r"Photos from \d{4}")
 SIDECARS = {".json", ".xmp", ".aae"}
-MEDIA = {
+PHOTOS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
-    ".bmp", ".tif", ".tiff", ".dng", ".mp4", ".mov", ".m4v", ".webm",
+    ".bmp", ".tif", ".tiff", ".dng",
+}
+MEDIA = PHOTOS | {
+    ".mp4", ".mov", ".m4v", ".webm",
     ".3gp", ".mkv", ".avi", ".mpg", ".mpeg", ".mts", ".m2ts", ".mp",
 }
 
@@ -134,6 +139,59 @@ def in_year_folder(path: Path, root: Path) -> bool:
     return any(YEAR.fullmatch(part) for part in path.relative_to(root).parts[:-1])
 
 
+def read_create_dates(paths: list[Path]) -> dict[Path, tuple[str, str, str]]:
+    try:
+        result = subprocess.run(
+            ["exiftool", "-j", "-EXIF:CreateDate", "-EXIF:SubSecTimeDigitized",
+             "-EXIF:OffsetTimeDigitized", *map(str, paths)],
+            capture_output=True, text=True, check=False,
+        )
+        records = json.loads(result.stdout)
+    except FileNotFoundError as exc:
+        raise click.ClickException("ExifTool is required to compare same-name photos") from exc
+    except ValueError as exc:
+        raise click.ClickException("could not read EXIF creation dates") from exc
+    dates = {}
+    for record in records:
+        stamp = record.get("CreateDate")
+        if "Error" not in record and isinstance(stamp, str) and re.fullmatch(
+            r"[1-9]\d{3}:(?:0[1-9]|1[0-2]):(?:0[1-9]|[12]\d|3[01]) \d{2}:\d{2}:\d{2}", stamp
+        ):
+            dates[Path(record["SourceFile"])] = (
+                stamp, str(record.get("SubSecTimeDigitized", "")), str(record.get("OffsetTimeDigitized", "")),
+            )
+    return dates
+
+
+def plan_same_name_photos(
+    root: Path, files: set[Path], digests: dict[Path, str], console: Console | None,
+) -> list[Action]:
+    photos = defaultdict(list)
+    for path in sorted(files):
+        if path.suffix.lower() in PHOTOS:
+            photos[path.name].append(path)
+    candidates = [path for paths in photos.values() if len(paths) > 1 for path in paths]
+    by_date = defaultdict(list)
+    with stage(console, "3. Checking EXIF creation dates...", len(candidates)) as update:
+        for index in range(0, len(candidates), 32):
+            batch = candidates[index:index + 32]
+            update(detail=batch[0].name)
+            for path, date in read_create_dates(batch).items():
+                by_date[(path.name, date)].append(path)
+            update(len(batch))
+
+    actions = []
+    for (_, (stamp, _, _)), paths in by_date.items():
+        sizes = {path: path.stat().st_size for path in paths}
+        kept = max(paths, key=sizes.__getitem__)
+        for path in paths:
+            if sizes[path] < sizes[kept]:
+                reason = f"same filename and EXIF CreateDate {stamp} as larger {kept.relative_to(root)}"
+                actions.append(Action("REMOVE", path, reason, digests[path], kept, digests[kept]))
+                files.remove(path)
+    return actions
+
+
 def clean_empty_albums(root: Path, files: set[Path], directories: set[Path],
                        actions: list[Action], *, report_remaining: bool = False) -> None:
     occupied = {path.parent for path in files}
@@ -174,10 +232,12 @@ def plan_changes(root: Path, phone: Path, console: Console | None = None) -> lis
             files.remove(path)
     clean_empty_albums(root, files | other, directories, actions)
 
+    passes.append(("3. Deduplicate same-name photos by EXIF date", plan_same_name_photos(root, files, digests, console)))
+
     actions = []
-    passes.append(("3. Remove embedded motion videos", actions))
+    passes.append(("4. Remove embedded motion videos", actions))
     clips = sorted(p for p in files if p.suffix.lower() == ".mp")
-    with stage(console, "3. Checking embedded motion videos...", len(clips)) as update:
+    with stage(console, "4. Checking embedded motion videos...", len(clips)) as update:
         for path in clips:
             update(detail=path.name)
             jpeg = path.with_name(path.name + ".jpg")
@@ -191,13 +251,13 @@ def plan_changes(root: Path, phone: Path, console: Console | None = None) -> lis
             update(1)
 
     actions = []
-    passes.append(("4. Copy Android originals", actions))
+    passes.append(("5. Copy Android originals", actions))
     takeout_names = defaultdict(list)
     phone_names = defaultdict(list)
     for path in sorted(files):
         if is_media(path):
             takeout_names[path.name].append(path)
-    with stage(console, "4. Scanning Android directories...") as update:
+    with stage(console, "5. Scanning Android directories...") as update:
         phone_files, _, _ = scan_tree(phone, lambda count: update(detail=f"{count:,} files found"))
     for path in sorted(phone_files):
         if is_media(path):
@@ -217,7 +277,7 @@ def plan_changes(root: Path, phone: Path, console: Console | None = None) -> lis
             actions.append(Action("SKIP", target, "destination is occupied"))
             continue
         candidates.append((target, source, digests[target] if existing else None))
-    phone_digests = hash_files([source for _, source, _ in candidates], console, "4. Hashing Android originals...")
+    phone_digests = hash_files([source for _, source, _ in candidates], console, "5. Hashing Android originals...")
     for target, source, expected in candidates:
         existing = expected is not None
         source_digest = phone_digests[source]
