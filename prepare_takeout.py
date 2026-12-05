@@ -24,6 +24,14 @@ from rich.progress import (
 )
 
 YEAR = re.compile(r"Photos from \d{4}")
+STAGES = {
+    1: "1. Remove sidecars",
+    2: "2. Deduplicate album media",
+    3: "3. Deduplicate same-name photos by EXIF date",
+    4: "4. Remove embedded motion videos",
+    5: "5. Copy Android originals",
+    6: "6. Album cleanup",
+}
 SIDECARS = {".json", ".xmp", ".aae"}
 PHOTOS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
@@ -102,6 +110,12 @@ def digest_file(path: Path, advance: Callable[[int], None] | None = None) -> str
             digest.update(chunk)
             advance(len(chunk))
         return digest.hexdigest()
+
+
+def cached_digest(digests: dict[Path, str], path: Path) -> str:
+    if path not in digests:
+        digests[path] = digest_file(path)
+    return digests[path]
 
 
 def hash_files(paths: list[Path], console: Console | None, title: str) -> dict[Path, str]:
@@ -187,7 +201,8 @@ def plan_same_name_photos(
         for path in paths:
             if sizes[path] < sizes[kept]:
                 reason = f"same filename and EXIF CreateDate {stamp} as larger {kept.relative_to(root)}"
-                actions.append(Action("REMOVE", path, reason, digests[path], kept, digests[kept]))
+                actions.append(Action("REMOVE", path, reason, cached_digest(digests, path),
+                                      kept, cached_digest(digests, kept)))
                 files.remove(path)
     return actions
 
@@ -205,95 +220,106 @@ def clean_empty_albums(root: Path, files: set[Path], directories: set[Path],
             directories.remove(path)
 
 
-def plan_changes(root: Path, phone: Path, console: Console | None = None) -> list[tuple[str, list[Action]]]:
+def plan_changes(root: Path, phone: Path, console: Console | None = None,
+                 *, skip: frozenset[int] = frozenset()) -> list[tuple[str, list[Action]]]:
     with stage(console, "Scanning Takeout directories...") as update:
         files, directories, other = scan_tree(root, lambda count: update(detail=f"{count:,} files found"))
-    actions: list[Action] = []
-    passes = [("1. Remove sidecars", actions)]
-
-    sidecars = hash_files(sorted(p for p in files if p.suffix.lower() in SIDECARS), console, "1. Checking sidecars...")
-    for path in sorted(files):
-        if path.suffix.lower() in SIDECARS:
-            actions.append(Action("REMOVE", path, "metadata sidecar", sidecars[path]))
-            files.remove(path)
-        elif not is_media(path):
-            actions.append(Action("KEEP", path, "unrecognized file type"))
-
-    actions = []
-    passes.append(("2. Deduplicate album media", actions))
-    media = sorted((path for path in files if is_media(path)), key=lambda p: (not in_year_folder(p, root), p))
-    digests = hash_files(media, console, "2. Hashing Takeout media (SHA-256)...")
+    passes: list[tuple[str, list[Action]]] = []
+    digests: dict[Path, str] = {}
     kept_by_digest: dict[str, Path] = {}
-    for path in media:
-        digest = digests[path]
-        kept = kept_by_digest.setdefault(digest, path)
-        if kept != path and not in_year_folder(path, root):
-            actions.append(Action("REMOVE", path, f"same SHA-256 as {kept.relative_to(root)}", digest, kept, digest))
-            files.remove(path)
-    clean_empty_albums(root, files | other, directories, actions)
 
-    passes.append(("3. Deduplicate same-name photos by EXIF date", plan_same_name_photos(root, files, digests, console)))
+    if 1 not in skip:
+        actions: list[Action] = []
+        passes.append((STAGES[1], actions))
 
-    actions = []
-    passes.append(("4. Remove embedded motion videos", actions))
-    clips = sorted(p for p in files if p.suffix.lower() == ".mp")
-    with stage(console, "4. Checking embedded motion videos...", len(clips)) as update:
-        for path in clips:
-            update(detail=path.name)
-            jpeg = path.with_name(path.name + ".jpg")
-            retained = jpeg if jpeg in files else kept_by_digest.get(digests.get(jpeg))
-            if retained in files and matches_tail(path, retained):
-                actions.append(Action("REMOVE", path, f"exact tail match in {retained.relative_to(root)}",
-                                      digests[path], retained, digests[retained]))
+        sidecars = hash_files(sorted(p for p in files if p.suffix.lower() in SIDECARS), console, "1. Checking sidecars...")
+        for path in sorted(files):
+            if path.suffix.lower() in SIDECARS:
+                actions.append(Action("REMOVE", path, "metadata sidecar", sidecars[path]))
                 files.remove(path)
-            else:
-                actions.append(Action("KEEP", path, "no exact embedded video match"))
-            update(1)
+            elif not is_media(path):
+                actions.append(Action("KEEP", path, "unrecognized file type"))
 
-    actions = []
-    passes.append(("5. Copy Android originals", actions))
-    takeout_names = defaultdict(list)
-    phone_names = defaultdict(list)
-    for path in sorted(files):
-        if is_media(path):
-            takeout_names[path.name].append(path)
-    with stage(console, "5. Scanning Android directories...") as update:
-        phone_files, _, _ = scan_tree(phone, lambda count: update(detail=f"{count:,} files found"))
-    for path in sorted(phone_files):
-        if is_media(path):
-            phone_names[path.name].append(path)
+    if 2 not in skip:
+        actions = []
+        passes.append((STAGES[2], actions))
+        media = sorted((path for path in files if is_media(path)), key=lambda p: (not in_year_folder(p, root), p))
+        digests = hash_files(media, console, "2. Hashing Takeout media (SHA-256)...")
+        for path in media:
+            digest = digests[path]
+            kept = kept_by_digest.setdefault(digest, path)
+            if kept != path and not in_year_folder(path, root):
+                actions.append(Action("REMOVE", path, f"same SHA-256 as {kept.relative_to(root)}", digest, kept, digest))
+                files.remove(path)
+        clean_empty_albums(root, files | other, directories, actions)
 
-    candidates = []
-    for name, originals in sorted(phone_names.items()):
-        existing = takeout_names[name]
-        if len(originals) != 1 or len(existing) > 1:
-            paths = [f"Takeout/{p.relative_to(root)}" for p in existing]
-            paths += [f"Android/{p.relative_to(phone)}" for p in originals]
-            actions.append(Action("SKIP", root / name, f"ambiguous filename ({', '.join(paths)})"))
-            continue
-        source = originals[0]
-        target = existing[0] if existing else root / name
-        if target in other or target in directories:
-            actions.append(Action("SKIP", target, "destination is occupied"))
-            continue
-        candidates.append((target, source, digests[target] if existing else None))
-    phone_digests = hash_files([source for _, source, _ in candidates], console, "5. Hashing Android originals...")
-    for target, source, expected in candidates:
-        existing = expected is not None
-        source_digest = phone_digests[source]
-        if expected == source_digest:
-            continue
-        reason = f"same filename as Android/{source.relative_to(phone)}" if existing else (
-            f"new media from Android/{source.relative_to(phone)}"
-        )
-        actions.append(Action("REPLACE" if existing else "ADD", target, reason, expected, source, source_digest))
-        files.add(target)
+    if 3 not in skip:
+        actions = plan_same_name_photos(root, files, digests, console)
+        passes.append((STAGES[3], actions))
 
-    actions = []
-    passes.append(("Album cleanup", actions))
-    if console is not None:
-        console.print("Checking remaining albums...")
-    clean_empty_albums(root, files | other, directories, actions, report_remaining=True)
+    if 4 not in skip:
+        actions = []
+        passes.append((STAGES[4], actions))
+        clips = sorted(p for p in files if p.suffix.lower() == ".mp")
+        with stage(console, "4. Checking embedded motion videos...", len(clips)) as update:
+            for path in clips:
+                update(detail=path.name)
+                jpeg = path.with_name(path.name + ".jpg")
+                retained = jpeg if jpeg in files else kept_by_digest.get(digests.get(jpeg))
+                if retained in files and matches_tail(path, retained):
+                    actions.append(Action("REMOVE", path, f"exact tail match in {retained.relative_to(root)}",
+                                          cached_digest(digests, path), retained, cached_digest(digests, retained)))
+                    files.remove(path)
+                else:
+                    actions.append(Action("KEEP", path, "no exact embedded video match"))
+                update(1)
+
+    if 5 not in skip:
+        actions = []
+        passes.append((STAGES[5], actions))
+        takeout_names = defaultdict(list)
+        phone_names = defaultdict(list)
+        for path in sorted(files):
+            if is_media(path):
+                takeout_names[path.name].append(path)
+        with stage(console, "5. Scanning Android directories...") as update:
+            phone_files, _, _ = scan_tree(phone, lambda count: update(detail=f"{count:,} files found"))
+        for path in sorted(phone_files):
+            if is_media(path):
+                phone_names[path.name].append(path)
+
+        candidates = []
+        for name, originals in sorted(phone_names.items()):
+            existing = takeout_names[name]
+            if len(originals) != 1 or len(existing) > 1:
+                paths = [f"Takeout/{p.relative_to(root)}" for p in existing]
+                paths += [f"Android/{p.relative_to(phone)}" for p in originals]
+                actions.append(Action("SKIP", root / name, f"ambiguous filename ({', '.join(paths)})"))
+                continue
+            source = originals[0]
+            target = existing[0] if existing else root / name
+            if target in other or target in directories:
+                actions.append(Action("SKIP", target, "destination is occupied"))
+                continue
+            candidates.append((target, source, cached_digest(digests, target) if existing else None))
+        phone_digests = hash_files([source for _, source, _ in candidates], console, "5. Hashing Android originals...")
+        for target, source, expected in candidates:
+            existing = expected is not None
+            source_digest = phone_digests[source]
+            if expected == source_digest:
+                continue
+            reason = f"same filename as Android/{source.relative_to(phone)}" if existing else (
+                f"new media from Android/{source.relative_to(phone)}"
+            )
+            actions.append(Action("REPLACE" if existing else "ADD", target, reason, expected, source, source_digest))
+            files.add(target)
+
+    if 6 not in skip:
+        actions = []
+        passes.append((STAGES[6], actions))
+        if console is not None:
+            console.print("Checking remaining albums...")
+        clean_empty_albums(root, files | other, directories, actions, report_remaining=True)
     return passes
 
 
@@ -336,11 +362,30 @@ def photos_root(path: Path) -> Path:
     return path
 
 
+def list_stages(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    if value and not ctx.resilient_parsing:
+        for title in STAGES.values():
+            click.echo(title)
+        ctx.exit()
+
+
+def parse_skip(_ctx: click.Context, param: click.Parameter, value: str | None) -> frozenset[int]:
+    if value is None:
+        return frozenset()
+    parts = [part.strip() for part in value.split(",")]
+    if any(part not in {str(number) for number in STAGES} for part in parts):
+        raise click.BadParameter("use comma-separated stage numbers from 1 to 6 (see --list)", param=param)
+    return frozenset(map(int, parts))
+
+
 @click.command()
+@click.option("--list", is_flag=True, is_eager=True, expose_value=False, callback=list_stages,
+              help="List stages and exit.")
+@click.option("--skip", callback=parse_skip, metavar="STAGES", help="Skip comma-separated stages, e.g. 1,2.")
 @click.argument("takeout", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.argument("android", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--apply", is_flag=True, help="Make the planned changes in Takeout. The default is a preview.")
-def main(takeout: Path, android: Path, apply: bool) -> None:
+def main(takeout: Path, android: Path, apply: bool, skip: frozenset[int]) -> None:
     """Prepare TAKEOUT in place using originals from ANDROID."""
     takeout, android = takeout.resolve(), android.resolve()
     if takeout.is_relative_to(android) or android.is_relative_to(takeout):
@@ -352,7 +397,11 @@ def main(takeout: Path, android: Path, apply: bool) -> None:
             click.echo(f"Applying changes to {root}")
         else:
             click.echo(f"{click.style('Preview only', fg='yellow')} for {root}")
-        for title, actions in plan_changes(root, android, console):
+        for number in sorted(skip):
+            click.echo(f"Skipping {STAGES[number]}", err=True)
+        if skip == STAGES.keys():
+            return
+        for title, actions in plan_changes(root, android, console, skip=skip):
             click.echo(f"\n{title}")
             for action in actions:
                 click.echo(f"  {action.verb} {action.path.relative_to(root)} ({action.reason})")

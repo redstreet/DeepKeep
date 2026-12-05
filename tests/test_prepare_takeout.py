@@ -108,6 +108,45 @@ def test_refuses_overlapping_inputs(roots):
     assert "separate directories" in result.output
 
 
+def test_list_stages_without_directories():
+    result = CliRunner().invoke(prep.main, ["--list"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == list(prep.STAGES.values())
+    assert not result.stderr
+
+
+@pytest.mark.parametrize("value", ["", "0", "7", "1,,2", "1,x"])
+def test_rejects_invalid_skip(roots, value):
+    takeout, phone = roots
+    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--skip", value])
+    assert result.exit_code == 2
+    assert "comma-separated stage numbers" in result.output
+
+
+def test_skip_early_stages_preserves_files_and_scans_only_needed_media(roots, monkeypatch):
+    takeout, phone = roots
+    put(takeout, "Photos from 2026/photo.jpg", b"same")
+    duplicate = put(takeout, "Album/photo.jpg", b"same")
+    sidecar = put(takeout, "Album/photo.jpg.json", b"{}")
+    clip = put(takeout, "Motion/photo.MP", b"video")
+    jpeg = put(takeout, "Motion/photo.MP.jpg", b"jpeg video")
+    digest = prep.digest_file
+
+    def check_digest(path, advance=None):
+        assert path in {clip, jpeg}
+        return digest(path, advance)
+
+    monkeypatch.setattr(prep, "digest_file", check_digest)
+    result = CliRunner().invoke(prep.main, [
+        str(takeout), str(phone), "--skip", "1, 2,3,5", "--apply",
+    ])
+    assert result.exit_code == 0, result.output
+    assert "Skipping 2. Deduplicate album media" in result.stderr
+    assert "Hashing Takeout media" not in result.stderr
+    assert duplicate.exists() and sidecar.exists()
+    assert not clip.exists() and jpeg.exists()
+
+
 def test_changed_retained_copy_prevents_deletion(roots):
     takeout, phone = roots
     kept = put(takeout, "Photos from 2026/photo.jpg", b"same")

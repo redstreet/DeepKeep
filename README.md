@@ -107,6 +107,11 @@ the cleanup passes alone. You can rerun preview or apply. Each run plans from th
 current files, so Android additions can become eligible for cleanup on a later
 run.
 
+Run `python prepare_takeout.py --list` to see the numbered stages. Use
+`--skip 1,2` with either preview or `--apply` to skip sidecar removal and
+album deduplication. Stage 6 is the final empty-album cleanup. Cleanup at the
+end of stage 2 is part of stage 2.
+
 ## Running Tests
 
 From the repository root, use Python 3.12 or later.
