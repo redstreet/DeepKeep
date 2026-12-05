@@ -1,5 +1,3 @@
-import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -16,95 +14,120 @@ def put(root: Path, name: str, data: bytes) -> Path:
 
 
 @pytest.fixture
-def roots(tmp_path, monkeypatch):
-    takeout, phone, output = (tmp_path / name for name in ("takeout", "phone", "output"))
+def roots(tmp_path):
+    takeout, phone = (tmp_path / name for name in ("takeout", "phone"))
     takeout.mkdir()
     phone.mkdir()
-    monkeypatch.setattr(prep.shutil, "which", lambda _: "/tool")
-    return takeout, phone, output
+    return takeout, phone
 
 
-def test_prepares_year_first_and_leaves_inputs_intact(roots):
-    takeout, phone, output = roots
-    primary = put(takeout, "Photos from 2026/photo.MP.jpg", b"jpeg embedded")
-    album = put(takeout, "Album/photo.MP.jpg", primary.read_bytes())
-    motion = put(takeout, "Album/photo.MP", b"embedded")
-    put(takeout, "Album/unique.jpg", b"only in album")
-    put(takeout, "Album/unique.jpg.json", b"{}")
-    other = put(takeout, "Album/other.MP", b"different")
-    put(takeout, "Album/other.MP.jpg", b"jpeg and other tail")
+def inventory(root):
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_four_passes_preview_and_apply(roots):
+    takeout, phone = roots
+    root = takeout / "Takeout/Google Photos"
+    put(root, "Photos from 2026/photo.jpg", b"compressed")
+    put(root, "Album/nested/photo.jpg", b"compressed")
+    put(root, "Album/photo.jpg.json", b"{}")
+    put(root, "Sidecars only/info.xmp", b"metadata")
+    put(root, "Photos from 2026/motion.MP.jpg", b"jpeg embedded")
+    put(root, "Motion album/motion.MP.jpg", b"jpeg embedded")
+    put(root, "Motion album/motion.MP", b"embedded")
+    put(root, "Keep album/unique.jpg", b"unique")
+    put(root, "Keep album/unknown.txt", b"unrecognized")
+    put(root, "Keep album/unmatched.MP", b"unmatched")
+    put(phone, "DCIM/photo.jpg", b"original resolution")
+    put(phone, "DCIM/addition.mp4", b"new video")
+    put(phone, "DCIM/skip.json", b"phone metadata")
+    old_takeout, old_phone = inventory(root), inventory(phone)
+    old_paths = set(root.rglob("*"))
     runner = CliRunner()
-    args = [str(takeout), str(phone), str(output)]
-    preview = runner.invoke(prep.main, [*args, "--dry-run"])
+    args = [str(takeout), str(phone)]
+
+    preview = runner.invoke(prep.main, args)
     assert preview.exit_code == 0, preview.output
-    assert not output.exists()
-    result = runner.invoke(prep.main, args)
+    lines = preview.output
+    assert lines.index("REMOVE Album/photo.jpg.json") < lines.index("REMOVE Album/nested/photo.jpg")
+    assert lines.index("RMDIR Album (") < lines.index("REMOVE Motion album/motion.MP (")
+    assert "exact tail match in Photos from 2026/motion.MP.jpg" in lines
+    assert lines.index("REMOVE Motion album/motion.MP (") < lines.index("REPLACE Photos from 2026/photo.jpg")
+    assert "ADD addition.mp4 (new media" in lines
+    assert "KEEP Keep album (album still contains files" in lines
+    assert inventory(root) == old_takeout
+    assert set(root.rglob("*")) == old_paths
+    assert inventory(phone) == old_phone
+
+    result = runner.invoke(prep.main, [*args, "--apply"])
     assert result.exit_code == 0, result.output
-    assert (output / "Photos from 2026/photo.MP.jpg").read_bytes() == primary.read_bytes()
-    assert (output / "Unsorted/unique.jpg").read_bytes() == b"only in album"
-    assert (output / "Takeout metadata/unique.jpg.json").read_bytes() == b"{}"
-    assert (output / "Unsorted/other.MP").read_bytes() == other.read_bytes()
-    assert not list(output.rglob("photo.MP"))
-    assert not (output / "Album").exists()
-    assert album.exists() and motion.exists()
-    report = json.loads((output / "preparation-report.json").read_text())
-    assert report == json.loads(preview.stdout)
-    assert len(report["sha256_duplicates"]) == len(report["embedded_motion_videos"]) == 1
-    assert runner.invoke(prep.main, args).exit_code != 0
+    assert result.output.splitlines()[1:] == preview.output.splitlines()[1:]
+    assert inventory(root) == {
+        Path("Photos from 2026/photo.jpg"): b"original resolution",
+        Path("Photos from 2026/motion.MP.jpg"): b"jpeg embedded",
+        Path("Keep album/unique.jpg"): b"unique",
+        Path("Keep album/unknown.txt"): b"unrecognized",
+        Path("Keep album/unmatched.MP"): b"unmatched",
+        Path("addition.mp4"): b"new video",
+    }
+    assert not any((root / name).exists() for name in ("Album", "Sidecars only", "Motion album"))
+    assert inventory(phone) == old_phone
+    repeat = runner.invoke(prep.main, args)
+    assert not any(f"  {verb} " in repeat.output for verb in ("ADD", "REPLACE", "REMOVE", "RMDIR"))
 
 
-def test_replaces_unique_match_and_keeps_ambiguous_copy(roots, monkeypatch):
-    takeout, phone, output = roots
-    first = put(takeout, "Photos from 2026/photo.jpg", b"small")
-    second = put(takeout, "Photos from 2026/another.jpg", b"other small")
-    original = put(phone, "DCIM/photo.jpg", b"full resolution")
-    put(phone, "DCIM/another.jpg", b"one candidate")
-    put(phone, "Downloads/another.jpg", b"another candidate")
-    monkeypatch.setattr(prep, "confidently_matches", lambda *_: True)
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), str(output)])
+def test_reports_ambiguous_names_and_ignores_symlinks(roots):
+    takeout, phone = roots
+    first = put(takeout, "Photos from 2026/photo.jpg", b"first")
+    second = put(takeout, "Album/photo.jpg", b"second")
+    put(phone, "DCIM/photo.jpg", b"original")
+    secret = put(phone, "DCIM/hidden.jpg", b"hidden")
+    (takeout / "symlink.jpg").symlink_to(secret)
+    (takeout / "linked-album").symlink_to(secret.parent, target_is_directory=True)
+    put(phone, "DCIM/symlink.jpg", b"would replace a symlink")
+    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--apply"])
     assert result.exit_code == 0, result.output
-    assert (output / "Photos from 2026/photo.jpg").read_bytes() == original.read_bytes()
-    assert (output / "Photos from 2026/another.jpg").read_bytes() == second.read_bytes()
-    assert first.read_bytes() == b"small"
-    assert original.read_bytes() == b"full resolution"
+    assert "ambiguous filename" in result.output
+    assert "destination is occupied" in result.output
+    assert first.read_bytes() == b"first" and second.read_bytes() == b"second"
+    assert (takeout / "symlink.jpg").is_symlink()
+    assert (takeout / "linked-album").is_symlink()
+    assert secret.read_bytes() == b"hidden"
 
 
-def test_refuses_output_inside_phone(roots):
-    takeout, phone, _ = roots
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), str(phone / "nested/output")])
+def test_refuses_overlapping_inputs(roots):
+    takeout, _ = roots
+    phone = takeout / "DCIM"
+    phone.mkdir()
+    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--apply"])
     assert result.exit_code != 0
-    assert not list(phone.iterdir())
+    assert "separate directories" in result.output
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg tools")
-def test_matcher_accepts_resized_image_and_rejects_different_image(tmp_path):
-    width = 96
-    pixels = bytes(channel for y in range(width) for x in range(width)
-                   for channel in (x * 2, y * 2, (x + y) // 2))
-    ppm = put(tmp_path, "source.ppm", b"P6\n96 96\n255\n" + pixels)
-    original = tmp_path / "full.jpg"
-    small = tmp_path / "small.jpg"
-    other = tmp_path / "other.jpg"
-    for dest, filters in ((original, "null"), (small, "scale=48:48"), (other, "hflip")):
-        prep.media_command("ffmpeg", "-v", "error", "-i", str(ppm), "-vf", filters,
-                           "-frames:v", "1", "-threads", "1", str(dest))
-    assert prep.confidently_matches(small, original)
-    assert not prep.confidently_matches(small, other)
-    assert not prep.confidently_matches(original, small)
+def test_changed_retained_copy_prevents_deletion(roots):
+    takeout, phone = roots
+    kept = put(takeout, "Photos from 2026/photo.jpg", b"same")
+    duplicate = put(takeout, "Album/photo.jpg", b"same")
+    action = next(a for _, actions in prep.plan_changes(takeout, phone) for a in actions if a.path == duplicate)
+    kept.write_bytes(b"changed after scanning")
+    with pytest.raises(prep.click.ClickException, match="file changed since scan"):
+        prep.apply_action(action)
+    assert duplicate.read_bytes() == b"same"
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg tools")
-def test_video_matcher_rejects_shorter_edit(tmp_path):
-    original = tmp_path / "full.mp4"
-    small = tmp_path / "small.mp4"
-    short = tmp_path / "short.mp4"
-    prep.media_command(
-        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "nullsrc=size=96x96:rate=10",
-        "-vf", "geq=lum='32+X*1.6+T*8':cb='96+Y/2':cr=128",
-        "-t", "2", "-c:v", "mpeg4", "-q:v", "2", str(original),
-    )
-    for dest, seconds in ((small, "2"), (short, "1")):
-        prep.media_command("ffmpeg", "-v", "error", "-i", str(original), "-t", seconds,
-                           "-vf", "scale=48:48", "-c:v", "mpeg4", "-q:v", "2", str(dest))
-    assert prep.confidently_matches(small, original)
-    assert not prep.confidently_matches(short, original)
+def test_failed_android_copy_preserves_takeout(roots, monkeypatch):
+    takeout, phone = roots
+    target = put(takeout, "Photos from 2026/photo.jpg", b"takeout")
+    source = put(phone, "DCIM/photo.jpg", b"phone")
+    action = next(a for _, actions in prep.plan_changes(takeout, phone) for a in actions if a.path == target)
+
+    def partial_copy(source, staged):
+        staged.write_bytes(b"partial")
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(prep.shutil, "copy2", partial_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        prep.apply_action(action)
+    assert target.read_bytes() == b"takeout"
+    assert source.read_bytes() == b"phone"
+    assert list(target.parent.iterdir()) == [target]

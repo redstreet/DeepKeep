@@ -73,28 +73,28 @@ If neither is set, DeepKeep defaults to `deepkeep.yaml` in the current directory
 
 ## Preparing Google Photos Takeout
 
-`prepare_takeout.py` is a separate Click command. Install `click` and make
-`ffmpeg` and `ffprobe` available on your PATH.
+`prepare_takeout.py` is a separate Click command. From the repository root:
 
 ```bash
-python prepare_takeout.py /path/to/Takeout /path/to/Android /path/to/upload --dry-run
-python prepare_takeout.py /path/to/Takeout /path/to/Android /path/to/upload
+python prepare_takeout.py /path/to/Takeout /path/to/Android
+python prepare_takeout.py /path/to/Takeout /path/to/Android --apply
 ```
 
-Use a new output directory outside both input trees. The command copies the
-prepared dataset and leaves both inputs untouched.
+The first command previews each change and its reason. `--apply` modifies the
+Takeout Google Photos tree in place. The Android tree is read-only input.
 
-- SHA-256 duplicates favor `Photos from YYYY` folders. Files found only in albums
-  move to `Unsorted` in the output, and JSON sidecars go to `Takeout metadata`.
-- A standalone `.MP` is omitted when it exactly matches the end of its companion
-  `.MP.jpg`. The output keeps the JPEG and its embedded video intact.
-- Phone substitutions require a matching filename stem, higher resolution,
-  compatible dimensions, and close agreement between decoded images or sampled
-  video frames. Videos also require matching duration within a small tolerance
-  and matching decoded audio when present. Ambiguous matches and protected Motion
-  Photo JPEGs stay as exported.
-- Review the JSON from `--dry-run` or `preparation-report.json` in the output for
-  duplicate paths, omitted motion videos, and phone substitutions.
+1. Remove metadata sidecars (`.json`, `.xmp`, and `.aae`). Keep the original
+   Takeout ZIPs if you want to preserve the exported metadata.
+2. Remove SHA-256 duplicates from albums, preferring `Photos from YYYY` copies.
+   Unique album files stay in place.
+3. Remove standalone `.MP` files that exactly match the tail of their companion
+   `.MP.jpg`. The report lists unmatched `.MP` files.
+4. Replace Takeout media with Android media of the same filename, including the
+   extension. Copy Android-only media into the Google Photos root and list each
+   addition. Ambiguous filenames are reported and left alone.
+
+The command removes empty album directories and lists those that still contain
+files. It requires Python and Click.
 
 ## Running Tests
 
@@ -109,7 +109,6 @@ python -m pytest -q
 
 The suite substitutes local test doubles for encryption and AWS calls. You can
 run it without AWS credentials, `age`, or `pass`.
-The Takeout media matcher test runs when `ffmpeg` and `ffprobe` are available.
 
 ## Encryption Setup
 

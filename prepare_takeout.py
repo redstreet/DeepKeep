@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Prepare a Google Photos upload dataset from Takeout and Android originals."""
+"""Prepare a Google Photos Takeout tree for upload."""
 
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
@@ -18,26 +15,46 @@ from pathlib import Path
 import click
 
 YEAR = re.compile(r"Photos from \d{4}")
-IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".avif"}
-VIDEOS = {".mp4", ".mov", ".m4v", ".webm", ".3gp", ".mkv"}
-FRAME_BYTES = 48 * 48 * 3
+SIDECARS = {".json", ".xmp", ".aae"}
+MEDIA = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
+    ".bmp", ".tif", ".tiff", ".dng", ".mp4", ".mov", ".m4v", ".webm",
+    ".3gp", ".mkv", ".avi", ".mpg", ".mpeg", ".mts", ".m2ts", ".mp",
+}
 
 
 @dataclass
-class Selection:
-    takeout: Path
-    source: Path
-    destination: Path
-    digest: str
+class Action:
+    verb: str
+    path: Path
+    reason: str
+    expected: str | None = None
+    source: Path | None = None
+    source_digest: str | None = None
 
 
-def walk_files(root: Path):
-    for folder, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if not (Path(folder) / d).is_symlink())
-        for name in sorted(files):
-            path = Path(folder) / name
-            if path.is_file() and not path.is_symlink():
-                yield path
+def scan_tree(root: Path) -> tuple[set[Path], set[Path], set[Path]]:
+    files, directories, other = set(), set(), set()
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        base = Path(folder)
+        for name in dirs[:]:
+            path = base / name
+            if path.is_symlink():
+                other.add(path)
+                dirs.remove(name)
+            else:
+                directories.add(path)
+        for name in names:
+            path = base / name
+            if not path.is_symlink() and path.is_file():
+                files.add(path)
+            else:
+                other.add(path)
+    return files, directories, other
 
 
 def digest_file(path: Path) -> str:
@@ -61,253 +78,167 @@ def matches_tail(video: Path, jpeg: Path) -> bool:
         return not clip.read(1) and not image.read(1)
 
 
-def media_kind(path: Path) -> str | None:
-    suffix = path.suffix.lower()
-    if suffix in IMAGES:
-        return "image"
-    if suffix in VIDEOS:
-        return "video"
-    return None
+def is_media(path: Path) -> bool:
+    return path.suffix.lower() in MEDIA
 
 
-def media_command(*args: str) -> bytes:
-    return subprocess.run(args, capture_output=True, check=True, timeout=90).stdout
+def in_year_folder(path: Path, root: Path) -> bool:
+    return any(YEAR.fullmatch(part) for part in path.relative_to(root).parts[:-1])
 
 
-def probe(path: Path) -> dict:
-    return json.loads(media_command(
-        "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)
-    ))
+def clean_empty_albums(root: Path, files: set[Path], directories: set[Path],
+                       actions: list[Action], *, report_remaining: bool = False) -> None:
+    occupied = {path.parent for path in files}
+    for path in sorted(directories, key=lambda p: (-len(p.parts), p)):
+        if path in occupied or in_year_folder(path, root) or YEAR.fullmatch(path.name):
+            occupied.add(path.parent)
+            if report_remaining and path.parent == root and not YEAR.fullmatch(path.name):
+                actions.append(Action("KEEP", path, "album still contains files or directories"))
+        else:
+            actions.append(Action("RMDIR", path, "empty album directory"))
+            directories.remove(path)
 
 
-def frame(path: Path, second: float, *, still: bool = False) -> bytes:
-    return media_command(
-        "ffmpeg", "-nostdin", "-v", "error", "-ss", f"{second:.6f}", "-i", str(path),
-        "-map", "0:v:0", "-frames:v", "2" if still else "1", "-vf", "scale=48:48:flags=area,setsar=1",
-        "-pix_fmt", "rgb24", "-threads", "1", "-f", "rawvideo", "pipe:1",
-    )
+def plan_changes(root: Path, phone: Path) -> list[tuple[str, list[Action]]]:
+    files, directories, other = scan_tree(root)
+    actions: list[Action] = []
+    passes = [("1. Remove sidecars", actions)]
 
+    for path in sorted(files):
+        if path.suffix.lower() in SIDECARS:
+            actions.append(Action("REMOVE", path, "metadata sidecar", digest_file(path)))
+            files.remove(path)
+        elif not is_media(path):
+            actions.append(Action("KEEP", path, "unrecognized file type"))
 
-def frames_match(first: bytes, second: bytes) -> bool:
-    if len(first) != FRAME_BYTES or len(second) != FRAME_BYTES:
-        return False
-    # Low-detail frames provide little evidence of identity.
-    gray = [sum(first[i:i + 3]) // 3 for i in range(0, FRAME_BYTES, 3)]
-    spread = sorted(gray)
-    if spread[-116] - spread[115] < 25:
-        return False
-    differences = [abs(a - b) for a, b in zip(first, second)]
-    return sum(differences) <= 5 * FRAME_BYTES and sum(d > 20 for d in differences) <= FRAME_BYTES // 50
+    actions = []
+    passes.append(("2. Deduplicate album media", actions))
+    media = sorted((path for path in files if is_media(path)), key=lambda p: (not in_year_folder(p, root), p))
+    digests = {path: digest_file(path) for path in media}
+    kept_by_digest: dict[str, Path] = {}
+    for path in media:
+        digest = digests[path]
+        kept = kept_by_digest.setdefault(digest, path)
+        if kept != path and not in_year_folder(path, root):
+            actions.append(Action("REMOVE", path, f"same SHA-256 as {kept.relative_to(root)}", digest, kept, digest))
+            files.remove(path)
+    clean_empty_albums(root, files | other, directories, actions)
 
-
-def dimensions(stream: dict) -> tuple[int, int]:
-    width, height = int(stream["width"]), int(stream["height"])
-    rotations = [item.get("rotation") for item in stream.get("side_data_list", [])]
-    rotation = next((value for value in rotations if value is not None), stream.get("tags", {}).get("rotate", 0))
-    return (height, width) if int(rotation) % 180 == 90 else (width, height)
-
-
-def audio_digest(path: Path) -> bytes:
-    return media_command(
-        "ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
-        "-c:a", "pcm_s16le", "-f", "hash", "-hash", "sha256", "pipe:1",
-    )
-
-
-def plain_jpeg(path: Path) -> bool:
-    if path.suffix.lower() not in {".jpg", ".jpeg"}:
-        return True
-    if path.stem.lower().endswith(".mp") or path.stat().st_size < 2:
-        return False
-    with path.open("rb") as file:
-        file.seek(-2, os.SEEK_END)
-        return file.read(2) == b"\xff\xd9"
-
-
-def confidently_matches(takeout: Path, phone: Path) -> bool:
-    kind = media_kind(takeout)
-    if kind is None or kind != media_kind(phone):
-        return False
-    try:
-        if kind == "image" and not (plain_jpeg(takeout) and plain_jpeg(phone)):
-            return False
-        a, b = probe(takeout), probe(phone)
-        av = [s for s in a["streams"] if s["codec_type"] == "video"]
-        bv = [s for s in b["streams"] if s["codec_type"] == "video"]
-        if len(av) != 1 or len(bv) != 1:
-            return False
-        aw, ah = dimensions(av[0])
-        bw, bh = dimensions(bv[0])
-        if min(aw, ah, bw, bh) <= 0 or bw < aw or bh < ah or bw * bh <= aw * ah:
-            return False
-        if abs((bw * ah) / (aw * bh) - 1) > 0.01:
-            return False
-        if kind == "image":
-            if len(a["streams"]) != 1 or len(b["streams"]) != 1:
-                return False
-            return frames_match(frame(takeout, 0, still=True), frame(phone, 0, still=True))
-
-        if any(s["codec_type"] not in {"video", "audio"} for s in a["streams"] + b["streams"]):
-            return False
-        aa = [s for s in a["streams"] if s["codec_type"] == "audio"]
-        ba = [s for s in b["streams"] if s["codec_type"] == "audio"]
-        if len(aa) != len(ba) or len(aa) > 1:
-            return False
-        if aa and any(aa[0].get(key) != ba[0].get(key) for key in ("sample_rate", "channels", "channel_layout")):
-            return False
-        da, db = float(a["format"]["duration"]), float(b["format"]["duration"])
-        if not math.isfinite(da) or not math.isfinite(db) or min(da, db) <= 0 or abs(da - db) > 0.1:
-            return False
-        duration = min(da, db)
-        samples = max(8, min(32, math.ceil(duration)))
-        for i in range(samples):
-            second = duration * (i + 0.5) / (samples + 1)
-            if not frames_match(frame(takeout, second), frame(phone, second)):
-                return False
-        return not aa or audio_digest(takeout) == audio_digest(phone)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        return False
-
-
-def unique_destination(path: Path, used: set[str]) -> Path:
-    candidate = path
-    index = 2
-    while candidate.as_posix().casefold() in used:
-        candidate = path.with_name(f"{path.stem} ({index}){path.suffix}")
-        index += 1
-    used.add(candidate.as_posix().casefold())
-    return candidate
-
-
-def prepare(takeout: Path, phone: Path) -> tuple[list[Selection], dict]:
-    files = sorted(walk_files(takeout), key=lambda path: (
-        not any(YEAR.fullmatch(p) for p in path.relative_to(takeout).parts[:-1]),
-        path.relative_to(takeout).as_posix(),
-    ))
-    originals = defaultdict(list)
-    for path in walk_files(phone):
-        if media_kind(path) is not None:
-            originals[(media_kind(path), path.stem.casefold())].append(path)
-
-    choices: dict[str, Selection] = {}
-    hashes: dict[Path, str] = {}
-    report: dict = {"sha256_duplicates": [], "embedded_motion_videos": [], "substitutions": [], "ambiguous": []}
-    used: set[str] = set()
-    for path in files:
-        relative = path.relative_to(takeout)
-        digest = digest_file(path)
-        hashes[path] = digest
-        if digest in choices:
-            report["sha256_duplicates"].append({"path": str(relative), "kept": str(choices[digest].takeout)})
-            continue
-        year = next((p for p in relative.parts[:-1] if YEAR.fullmatch(p)), None)
-        folder = "Takeout metadata" if path.suffix.lower() == ".json" else year or "Unsorted"
-        choices[digest] = Selection(relative, path, unique_destination(Path(folder) / path.name, used), digest)
-
-    motion_jpegs = set()
-    for path in files:
+    actions = []
+    passes.append(("3. Remove embedded motion videos", actions))
+    for path in sorted(files):
         if path.suffix.lower() != ".mp":
             continue
         jpeg = path.with_name(path.name + ".jpg")
-        if jpeg not in hashes or hashes[jpeg] == hashes[path] or hashes[jpeg] not in choices:
-            continue
-        if hashes[path] in choices and matches_tail(path, jpeg):
-            removed = choices.pop(hashes[path])
-            motion_jpegs.add(hashes[jpeg])
-            report["embedded_motion_videos"].append({
-                "path": str(removed.takeout), "jpeg": str(choices[hashes[jpeg]].destination),
-                "bytes": path.stat().st_size,
-            })
-
-    final: dict[str, Selection] = {}
-    for selection in choices.values():
-        key = (media_kind(selection.source), selection.source.stem.casefold())
-        candidates = () if selection.digest in motion_jpegs else originals.get(key, ())
-        matches = {}
-        for candidate in candidates:
-            if confidently_matches(selection.source, candidate):
-                matches.setdefault(digest_file(candidate), candidate)
-        if len(matches) > 1:
-            report["ambiguous"].append(str(selection.takeout))
-        elif matches:
-            selection.digest, replacement = next(iter(matches.items()))
-            if replacement.suffix.lower() != selection.source.suffix.lower():
-                selection.destination = unique_destination(selection.destination.with_suffix(replacement.suffix), used)
-            selection.source = replacement
-        if selection.digest in final:
-            report["sha256_duplicates"].append({"path": str(selection.takeout), "kept": str(final[selection.digest].takeout)})
+        retained = jpeg if jpeg in files else kept_by_digest.get(digests.get(jpeg))
+        if retained in files and matches_tail(path, retained):
+            actions.append(Action("REMOVE", path, f"exact tail match in {retained.relative_to(root)}",
+                                  digests[path], retained, digests[retained]))
+            files.remove(path)
         else:
-            final[selection.digest] = selection
-            if len(matches) == 1:
-                report["substitutions"].append({
-                    "path": str(selection.takeout), "phone": str(selection.source.relative_to(phone)),
-                })
-    report["files"] = [
-        {"takeout": str(s.takeout), "output": str(s.destination), "sha256": s.digest} for s in final.values()
-    ]
-    return list(final.values()), report
+            actions.append(Action("KEEP", path, "no exact embedded video match"))
+
+    actions = []
+    passes.append(("4. Copy Android originals", actions))
+    takeout_names = defaultdict(list)
+    phone_names = defaultdict(list)
+    for path in sorted(files):
+        if is_media(path):
+            takeout_names[path.name].append(path)
+    for path in sorted(scan_tree(phone)[0]):
+        if is_media(path):
+            phone_names[path.name].append(path)
+
+    for name, originals in sorted(phone_names.items()):
+        existing = takeout_names[name]
+        if len(originals) != 1 or len(existing) > 1:
+            paths = [f"Takeout/{p.relative_to(root)}" for p in existing]
+            paths += [f"Android/{p.relative_to(phone)}" for p in originals]
+            actions.append(Action("SKIP", root / name, f"ambiguous filename ({', '.join(paths)})"))
+            continue
+        source = originals[0]
+        target = existing[0] if existing else root / name
+        if target in other or target in directories:
+            actions.append(Action("SKIP", target, "destination is occupied"))
+            continue
+        expected = digests[target] if existing else None
+        source_digest = digest_file(source)
+        if expected == source_digest:
+            continue
+        reason = f"same filename as Android/{source.relative_to(phone)}" if existing else (
+            f"new media from Android/{source.relative_to(phone)}"
+        )
+        actions.append(Action("REPLACE" if existing else "ADD", target, reason, expected, source, source_digest))
+        files.add(target)
+
+    actions = []
+    passes.append(("Album cleanup", actions))
+    clean_empty_albums(root, files | other, directories, actions, report_remaining=True)
+    return passes
+
+
+def check_file(path: Path, digest: str | None) -> None:
+    if path.resolve() != path or not path.is_file() or digest_file(path) != digest:
+        raise click.ClickException(f"file changed since scan: {path}")
+
+
+def apply_action(action: Action) -> None:
+    path = action.path
+    if action.verb in {"KEEP", "SKIP"}:
+        return
+    if path.resolve() != path:
+        raise click.ClickException(f"path changed since scan: {path}")
+    if action.verb == "RMDIR":
+        path.rmdir()
+        return
+    if action.expected is not None:
+        check_file(path, action.expected)
+    if action.source is not None:
+        check_file(action.source, action.source_digest)
+    if action.verb == "REMOVE":
+        path.unlink()
+        return
+    with tempfile.TemporaryDirectory(prefix=".prepare-takeout-", dir=path.parent) as temporary:
+        staged = Path(temporary) / "media"
+        shutil.copy2(action.source, staged)
+        check_file(staged, action.source_digest)
+        if action.expected is None:
+            os.link(staged, path)
+        else:
+            check_file(path, action.expected)
+            staged.replace(path)
 
 
 def photos_root(path: Path) -> Path:
     for candidate in (path / "Takeout" / "Google Photos", path / "Google Photos"):
-        if candidate.is_dir():
-            return candidate.resolve()
+        if candidate.is_dir() and candidate.resolve() == candidate:
+            return candidate
     return path
-
-
-def overlaps(first: Path, second: Path) -> bool:
-    return first == second or first.is_relative_to(second) or second.is_relative_to(first)
 
 
 @click.command()
 @click.argument("takeout", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.argument("phone", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.argument("output", type=click.Path(path_type=Path))
-@click.option("--dry-run", is_flag=True, help="Print the preparation report without writing an output directory.")
-def main(takeout: Path, phone: Path, output: Path, dry_run: bool) -> None:
-    """Prepare an upload dataset from TAKEOUT and PHONE in a new OUTPUT directory."""
-    takeout_input = takeout.resolve()
-    takeout = photos_root(takeout_input)
-    phone, output = phone.resolve(), output.resolve()
-    if any(overlaps(phone, root) for root in (takeout_input, takeout)) or any(
-        overlaps(output, root) for root in (takeout_input, takeout, phone)
-    ):
-        raise click.ClickException("Takeout, phone, and output must be separate directories")
-    if output.exists():
-        raise click.ClickException(f"output already exists: {output}")
-    for tool in ("ffprobe", "ffmpeg"):
-        if not shutil.which(tool):
-            raise click.ClickException(f"required executable not found: {tool}")
+@click.argument("android", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--apply", is_flag=True, help="Make the planned changes in Takeout. The default is a preview.")
+def main(takeout: Path, android: Path, apply: bool) -> None:
+    """Prepare TAKEOUT in place using originals from ANDROID."""
+    takeout, android = takeout.resolve(), android.resolve()
+    if takeout.is_relative_to(android) or android.is_relative_to(takeout):
+        raise click.ClickException("Takeout and Android must be separate directories")
+    root = photos_root(takeout)
     try:
-        click.echo("Scanning Takeout and comparing phone originals...", err=True)
-        selections, report = prepare(takeout, phone)
-        if dry_run:
-            click.echo(json.dumps(report, indent=2))
-            return
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".prepare-takeout-", dir=output.parent) as temporary:
-            staged = Path(temporary) / "dataset"
-            staged.mkdir()
-            for selection in selections:
-                target = staged / selection.destination
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(selection.source, target)
-                if digest_file(target) != selection.digest:
-                    raise click.ClickException(f"source changed during preparation: {selection.source}")
-            (staged / "preparation-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            output.mkdir()
-            try:
-                staged.replace(output)
-            except OSError:
-                output.rmdir()
-                raise
+        click.echo(f"{'Applying changes to' if apply else 'Preview only for'} {root}")
+        for title, actions in plan_changes(root, android):
+            click.echo(f"\n{title}")
+            for action in actions:
+                click.echo(f"  {action.verb} {action.path.relative_to(root)} ({action.reason})")
+                if apply:
+                    try:
+                        apply_action(action)
+                    except OSError as exc:
+                        raise click.ClickException(f"{action.verb} {action.path}: {exc}") from exc
     except OSError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(f"Prepared {len(selections):,} files in {output}")
-    click.echo(f"Exact duplicates: {len(report['sha256_duplicates']):,}")
-    click.echo(f"Embedded motion videos: {len(report['embedded_motion_videos']):,}")
-    click.echo(f"Phone originals substituted: {len(report['substitutions']):,}")
-    click.echo(f"Ambiguous matches kept from Takeout: {len(report['ambiguous']):,}")
 
 
 if __name__ == "__main__":
