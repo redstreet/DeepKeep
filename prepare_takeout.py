@@ -43,6 +43,27 @@ MEDIA = PHOTOS | {
 }
 
 
+@dataclass(frozen=True)
+class FileState:
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def file_state(path: Path) -> FileState:
+    if path.resolve() != path or not path.is_file():
+        raise click.ClickException(f"expected a regular file: {path}")
+    stat = path.stat()
+    return FileState(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def check_state(path: Path, expected: FileState) -> None:
+    if file_state(path) != expected:
+        raise click.ClickException(f"file changed since scan: {path}")
+
+
 @dataclass
 class Action:
     verb: str
@@ -51,6 +72,8 @@ class Action:
     expected: str | None = None
     source: Path | None = None
     source_digest: str | None = None
+    source_state: FileState | None = None
+    target_state: FileState | None = None
 
 
 @contextmanager
@@ -301,18 +324,36 @@ def plan_changes(root: Path, phone: Path, console: Console | None = None,
             if target in other or target in directories:
                 actions.append(Action("SKIP", target, "destination is occupied"))
                 continue
-            candidates.append((target, source, cached_digest(digests, target) if existing else None))
-        phone_digests = hash_files([source for _, source, _ in candidates], console, "5. Hashing Android originals...")
-        for target, source, expected in candidates:
-            existing = expected is not None
-            source_digest = phone_digests[source]
-            if expected == source_digest:
+            source_state = file_state(source)
+            target_state = file_state(target) if existing else None
+            if target_state is not None and source_state.size <= target_state.size:
+                actions.append(Action("SKIP", target, "Android file is the same size or smaller"))
                 continue
-            reason = f"same filename as Android/{source.relative_to(phone)}" if existing else (
-                f"new media from Android/{source.relative_to(phone)}"
-            )
-            actions.append(Action("REPLACE" if existing else "ADD", target, reason, expected, source, source_digest))
-            files.add(target)
+            candidates.append((target, source, target_state, source_state))
+        with stage(console, "5. Checking Android copy candidates...", len(candidates)) as update:
+            for index in range(0, len(candidates), 16):
+                batch = candidates[index:index + 16]
+                exif_paths = [p for target, source, old, _ in batch if old is not None for p in (target, source)]
+                update(detail=batch[0][0].name)
+                dates = read_create_dates(exif_paths) if exif_paths else {}
+                for target, source, old, new in batch:
+                    check_state(source, new)
+                    origin = f"Android/{source.relative_to(phone)}"
+                    if old is not None:
+                        check_state(target, old)
+                        if target not in dates or source not in dates:
+                            actions.append(Action("SKIP", target, "missing or unreadable EXIF CreateDate"))
+                            continue
+                        if dates[target] != dates[source]:
+                            actions.append(Action("SKIP", target, "EXIF CreateDate differs"))
+                            continue
+                        reason = f"larger copy from {origin} with matching EXIF CreateDate"
+                    else:
+                        reason = f"new media from {origin}"
+                    actions.append(Action("REPLACE" if old is not None else "ADD", target, reason,
+                                          source=source, source_state=new, target_state=old))
+                    files.add(target)
+                update(len(batch))
 
     if 6 not in skip:
         actions = []
@@ -339,19 +380,27 @@ def apply_action(action: Action) -> None:
         return
     if action.expected is not None:
         check_file(path, action.expected)
-    if action.source is not None:
-        check_file(action.source, action.source_digest)
     if action.verb == "REMOVE":
+        if action.source is not None:
+            check_file(action.source, action.source_digest)
         path.unlink()
         return
+    assert action.source is not None and action.source_state is not None
+    check_state(action.source, action.source_state)
+    if action.target_state is not None:
+        check_state(path, action.target_state)
     with tempfile.TemporaryDirectory(prefix=".prepare-takeout-", dir=path.parent) as temporary:
         staged = Path(temporary) / "media"
         shutil.copy2(action.source, staged)
-        check_file(staged, action.source_digest)
-        if action.expected is None:
+        if staged.stat().st_size != action.source_state.size:
+            raise click.ClickException(f"incorrect staged copy size: {action.source}")
+        check_state(action.source, action.source_state)
+        if path.resolve() != path:
+            raise click.ClickException(f"path changed since scan: {path}")
+        if action.target_state is None:
             os.link(staged, path)
         else:
-            check_file(path, action.expected)
+            check_state(path, action.target_state)
             staged.replace(path)
 
 

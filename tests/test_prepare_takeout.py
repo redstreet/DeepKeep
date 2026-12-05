@@ -28,7 +28,14 @@ def inventory(root):
     return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-def test_four_passes_preview_and_apply(roots):
+@pytest.fixture
+def matching_exif(monkeypatch):
+    monkeypatch.setattr(prep, "read_create_dates", lambda paths: {
+        path: ("2026:04:01 12:00:00", "01", "-07:00") for path in paths
+    })
+
+
+def test_passes_preview_and_apply(roots, matching_exif):
     takeout, phone = roots
     root = takeout / "Takeout/Google Photos"
     put(root, "Photos from 2026/photo.jpg", b"compressed")
@@ -158,10 +165,10 @@ def test_changed_retained_copy_prevents_deletion(roots):
     assert duplicate.read_bytes() == b"same"
 
 
-def test_failed_android_copy_preserves_takeout(roots, monkeypatch):
+def test_failed_android_copy_preserves_takeout(roots, monkeypatch, matching_exif):
     takeout, phone = roots
     target = put(takeout, "Photos from 2026/photo.jpg", b"takeout")
-    source = put(phone, "DCIM/photo.jpg", b"phone")
+    source = put(phone, "DCIM/photo.jpg", b"phone original")
     action = next(a for _, actions in prep.plan_changes(takeout, phone) for a in actions if a.path == target)
 
     def partial_copy(source, staged):
@@ -172,14 +179,14 @@ def test_failed_android_copy_preserves_takeout(roots, monkeypatch):
     with pytest.raises(OSError, match="copy interrupted"):
         prep.apply_action(action)
     assert target.read_bytes() == b"takeout"
-    assert source.read_bytes() == b"phone"
+    assert source.read_bytes() == b"phone original"
     assert list(target.parent.iterdir()) == [target]
 
 
-def test_status_precedes_hashing_and_apply(roots, monkeypatch):
+def test_status_precedes_hashing_and_apply(roots, monkeypatch, matching_exif):
     takeout, phone = roots
     put(takeout, "Photos from 2026/photo.jpg", b"takeout")
-    put(phone, "DCIM/photo.jpg", b"phone")
+    put(phone, "DCIM/photo.jpg", b"phone original")
     digest, apply_action = prep.digest_file, prep.apply_action
     messages = []
     console_print = prep.Console.print
@@ -189,8 +196,8 @@ def test_status_precedes_hashing_and_apply(roots, monkeypatch):
         return console_print(console, title, **kwargs)
 
     def checked_digest(path, advance=None):
-        title = "Hashing Android originals" if path.is_relative_to(phone) else "Hashing Takeout media"
-        assert any(title in message for message in messages)
+        assert not path.is_relative_to(phone)
+        assert any("Hashing Takeout media" in message for message in messages)
         return digest(path, advance)
 
     def checked_apply(action):
@@ -206,6 +213,72 @@ def test_status_precedes_hashing_and_apply(roots, monkeypatch):
     assert "Hashing" not in result.stdout
     assert "Scanning Takeout directories" in result.stderr
     assert "\x1b" not in result.stderr
+
+
+@pytest.mark.parametrize("data,date,reason", [
+    (b"small", None, "same size or smaller"),
+    (b"x", None, "same size or smaller"),
+    (b"larger copy", None, "missing or unreadable EXIF CreateDate"),
+    (b"larger copy", ("2026:04:01 12:00:00", "02", "-07:00"), "EXIF CreateDate differs"),
+    (b"larger copy", ("2026:04:01 12:00:00", "01", "+01:00"), "EXIF CreateDate differs"),
+    (b"larger copy", ("2026:04:01 12:00:01", "01", "-07:00"), "EXIF CreateDate differs"),
+])
+def test_android_keeps_takeout_when_replacement_rule_fails(roots, monkeypatch, data, date, reason):
+    takeout, phone = roots
+    target = put(takeout, "photo.jpg", b"small")
+    source = put(phone, "photo.jpg", data)
+
+    def dates(paths):
+        assert len(data) > 5
+        assert paths == [target, source]
+        result = {target: ("2026:04:01 12:00:00", "01", "-07:00")}
+        if date is not None:
+            result[source] = date
+        return result
+
+    monkeypatch.setattr(prep, "read_create_dates", dates)
+    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--skip", "1,2,3,4,6", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert reason in result.stdout
+    assert target.read_bytes() == b"small"
+
+
+@pytest.mark.parametrize("changed", ["source", "target"])
+def test_android_copy_detects_changes_during_staging(roots, monkeypatch, matching_exif, changed):
+    takeout, phone = roots
+    target = put(takeout, "photo.jpg", b"small")
+    source = put(phone, "photo.jpg", b"larger phone copy")
+    action = prep.plan_changes(takeout, phone, skip=frozenset({1, 2, 3, 4, 6}))[0][1][0]
+    copy = prep.shutil.copy2
+
+    def changed_copy(src, staged):
+        copy(src, staged)
+        (source if changed == "source" else target).write_bytes(b"changed")
+
+    monkeypatch.setattr(prep.shutil, "copy2", changed_copy)
+    with pytest.raises(prep.click.ClickException, match="file changed since scan"):
+        prep.apply_action(action)
+    assert target.read_bytes() == (b"small" if changed == "source" else b"changed")
+    assert list(takeout.iterdir()) == [target]
+
+
+def test_android_addition_never_hashes_or_overwrites(roots, monkeypatch):
+    takeout, phone = roots
+    source = put(phone, "new.mp4", b"new video")
+
+    def unexpected(*args):
+        pytest.fail("Android additions should not hash files or read EXIF")
+
+    monkeypatch.setattr(prep, "digest_file", unexpected)
+    monkeypatch.setattr(prep, "read_create_dates", unexpected)
+    action = prep.plan_changes(takeout, phone, skip=frozenset({1, 2, 3, 4, 6}))[0][1][0]
+    target = put(takeout, "new.mp4", b"occupied")
+    with pytest.raises(FileExistsError):
+        prep.apply_action(action)
+    assert target.read_bytes() == b"occupied"
+    target.unlink()
+    prep.apply_action(action)
+    assert target.read_bytes() == source.read_bytes() == b"new video"
 
 
 def test_hash_progress_updates_for_each_chunk(tmp_path):
