@@ -622,6 +622,156 @@ def test_run_formats_called_process_error(monkeypatch) -> None:
     assert "stderr:\nAccessDenied" in message
 
 
+@pytest.mark.parametrize("jpeg_already_archived", [False, True])
+def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived):
+    source, storage, config = repo
+    clip = b"motion video"
+    image = b"jpeg bytes" * 110_000 + clip
+    jpeg = source / "photo.MP.jpg"
+    jpeg.write_bytes(image)
+    runner = CliRunner()
+
+    def invoke(*args):
+        result = runner.invoke(deepkeep.cli, cli_args(config, *args))
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    if jpeg_already_archived:
+        invoke("backup", str(source))
+    video = source / "photo.MP"
+    video.write_bytes(clip)
+    os.utime(video, (1_700_000_000, 1_700_000_000))
+    loaded = deepkeep.load_config(config)
+    catalog = Path(loaded["catalog_path"])
+    before = catalog.read_bytes() if catalog.exists() else None
+    objects = set(storage.rglob("*"))
+    work = set(Path(loaded["work_root"]).rglob("*"))
+    assert "Motion Photo payload saved" in invoke("backup", "--dry-run", str(source))
+    preview = deepkeep.backup_source(loaded, source, dry_run=True)
+    assert preview["motion_files"] == 1
+    assert preview["motion_bytes"] == preview["motion_bytes_saved"] == len(clip)
+    assert (catalog.read_bytes() if catalog.exists() else None) == before
+    assert set(storage.rglob("*")) == objects
+    assert set(Path(loaded["work_root"]).rglob("*")) == work
+    assert deepkeep.backup_source(loaded, source) == preview
+    expected_packs = 2 if jpeg_already_archived else 1
+    assert len(list(storage.rglob("pack-*.age"))) == expected_packs
+    members = []
+    for pack in storage.rglob("pack-*.age"):
+        with tarfile.open(pack) as tf:
+            members.extend(tf.getnames())
+    assert members.count("files/photo.MP.jpg") == 1
+    assert "files/photo.MP" not in members
+    assert db_rows(config, "SELECT byte_offset FROM files WHERE byte_offset IS NOT NULL")[0][0] == len(image) - len(clip)
+    repeat = deepkeep.backup_source(loaded, source, dry_run=True)
+    assert repeat["motion_files"] == 1
+    assert repeat["motion_bytes_saved"] == 0
+
+    for (pack_id,) in db_rows(config, "SELECT pack_id FROM packs"):
+        invoke("verify-pack", pack_id)
+    dest = tmp_path / "video-only"
+    invoke("restore", "--dest", str(dest), "photo.MP", "--as-of-run",
+           db_rows(config, "SELECT run_id FROM path_versions WHERE path='photo.MP'")[0][0])
+    assert (dest / video.name).read_bytes() == clip
+    assert int((dest / video.name).stat().st_mtime) == 1_700_000_000
+    catalog.unlink()
+    invoke("rebuild-catalog")
+    dest = tmp_path / "both"
+    invoke("restore", "--dest", str(dest), "--all")
+    assert (dest / video.name).read_bytes() == clip
+    assert (dest / jpeg.name).read_bytes() == image
+
+
+@pytest.mark.parametrize("clip", [b"", b"mismatch"])
+def test_motion_photo_nonmatches_are_stored(fake_crypto, repo, clip):
+    source, storage, config = repo
+    (source / "photo.MP").write_bytes(clip)
+    (source / "photo.MP.jpg").write_bytes(b"jpeg and different video")
+    stats = deepkeep.backup_source(deepkeep.load_config(config), source)
+    assert stats["motion_files"] == stats["motion_bytes_saved"] == 0
+    with tarfile.open(next(storage.rglob("pack-*.age"))) as tf:
+        assert tf.extractfile("files/photo.MP").read() == clip
+
+
+def test_motion_photo_rejects_invalid_range(tmp_path):
+    tar = tmp_path / "pack.tar"
+    with tarfile.open(tar, "w") as tf:
+        info = tarfile.TarInfo("files/photo.MP.jpg")
+        info.size = 4
+        tf.addfile(info, deepkeep.io.BytesIO(b"jpeg"))
+    with tarfile.open(tar) as tf:
+        with pytest.raises(deepkeep.DeepKeepError, match="invalid byte range"):
+            deepkeep.pack_member_digest(tf, {"member_path": info.name, "byte_offset": 3, "size": 2})
+
+
+def test_motion_photo_range_survives_interrupted_upload(fake_crypto, repo, tmp_path, monkeypatch):
+    source, storage, config = repo
+    (source / "photo.MP").write_bytes(b"video")
+    (source / "photo.MP.jpg").write_bytes(b"jpeg video")
+    loaded = deepkeep.load_config(config)
+
+    def fail_upload(*args):
+        raise deepkeep.DeepKeepError("interrupted upload")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deepkeep.LocalBackend, "put_object", fail_upload)
+        with pytest.raises(deepkeep.DeepKeepError, match="interrupted upload"):
+            deepkeep.backup_source(loaded, source)
+    assert db_rows(config, "SELECT * FROM files") == []
+    stats = deepkeep.backup_source(loaded, source)
+    assert stats["files_new"] == 0
+    assert len(list(storage.rglob("pack-*.age"))) == 1
+    dest = tmp_path / "resumed"
+    assert deepkeep.restore_prefixes(loaded, (), dest, restore_all=True) == (2, 0)
+    assert (dest / "photo.MP").read_bytes() == b"video"
+
+
+def test_motion_photo_already_archived_video_has_no_savings(fake_crypto, repo):
+    source, _, config = repo
+    (source / "photo.MP").write_bytes(b"video")
+    loaded = deepkeep.load_config(config)
+    deepkeep.backup_source(loaded, source)
+    (source / "photo.MP.jpg").write_bytes(b"jpeg video")
+    stats = deepkeep.backup_source(loaded, source)
+    assert stats["motion_files"] == 1
+    assert stats["motion_bytes"] == 5
+    assert stats["motion_bytes_saved"] == 0
+    assert stats["bytes_new"] == len(b"jpeg video")
+    assert all(row[0] is None for row in db_rows(config, "SELECT byte_offset FROM files"))
+
+
+def test_motion_photo_changed_after_scan_is_not_uploaded(fake_crypto, repo, monkeypatch):
+    source, storage, config = repo
+    (source / "photo.MP").write_bytes(b"video")
+    jpeg = source / "photo.MP.jpg"
+    jpeg.write_bytes(b"jpeg video")
+    write_tar = deepkeep.write_tar
+
+    def write_changed_tar(*args, **kwargs):
+        jpeg.write_bytes(b"edit video")
+        return write_tar(*args, **kwargs)
+
+    monkeypatch.setattr(deepkeep, "write_tar", write_changed_tar)
+    with pytest.raises(deepkeep.DeepKeepError, match="motion photo changed while packing"):
+        deepkeep.backup_source(deepkeep.load_config(config), source)
+    assert list(storage.rglob("pack-*.age")) == []
+    assert db_rows(config, "SELECT * FROM files") == []
+
+
+def test_motion_photo_catalog_migrates_existing_files(repo):
+    _, _, config = repo
+    loaded = deepkeep.load_config(config)
+    db = sqlite3.connect(loaded["catalog_path"])
+    db.execute("CREATE TABLE files(sha256 TEXT PRIMARY KEY, size INTEGER, pack_id TEXT, tar_path TEXT)")
+    db.execute("INSERT INTO files VALUES ('old', 1, 'pack', 'files/old')")
+    db.commit()
+    db.close()
+    assert [tuple(row) for row in db_rows(config, "SELECT sha256, byte_offset FROM files")] == [("old", None)]
+    db = deepkeep.connect_db(loaded)
+    deepkeep.close_db(db)
+    assert [tuple(row) for row in db_rows(config, "SELECT sha256, byte_offset FROM files")] == [("old", None)]
+
+
 def test_backup_restore_verify_and_rebuild(fake_crypto, repo: tuple[Path, Path, Path], tmp_path: Path) -> None:
     source, storage, config = repo
     (source / "a").mkdir()

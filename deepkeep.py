@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,6 +77,8 @@ class Entry:
     size: int
     sha256: str
     mtime: str
+    byte_offset: int | None = None
+    member_pack_id: str | None = None
 
     def manifest(self) -> dict[str, object]:
         return {
@@ -85,6 +87,8 @@ class Entry:
             "size": self.size,
             "sha256": self.sha256,
             "mtime": self.mtime,
+            **({"byte_offset": self.byte_offset} if self.byte_offset is not None else {}),
+            **({"member_pack_id": self.member_pack_id} if self.member_pack_id is not None else {}),
         }
 
 
@@ -142,6 +146,8 @@ class StagedPack:
                 size=int(item["size"]),
                 sha256=str(item["sha256"]),
                 mtime=str(item["mtime"]),
+                byte_offset=item.get("byte_offset"),
+                member_pack_id=item.get("member_pack_id"),
             )
             for item in self.entries
         ]
@@ -150,11 +156,7 @@ class StagedPack:
         self.entries.append(
             {
                 "source": str(entry.source),
-                "original_path": entry.rel_path,
-                "member_path": entry.member_path,
-                "size": entry.size,
-                "sha256": entry.sha256,
-                "mtime": entry.mtime,
+                **entry.manifest(),
             }
         )
 
@@ -713,7 +715,8 @@ def connect_db(config: dict[str, object], *, persist: bool = True) -> sqlite3.Co
             sha256 TEXT PRIMARY KEY,
             size INTEGER NOT NULL,
             pack_id TEXT NOT NULL,
-            tar_path TEXT NOT NULL
+            tar_path TEXT NOT NULL,
+            byte_offset INTEGER
         );
         CREATE TABLE IF NOT EXISTS packs (
             pack_id TEXT PRIMARY KEY,
@@ -771,6 +774,8 @@ def connect_db(config: dict[str, object], *, persist: bool = True) -> sqlite3.Co
         CREATE INDEX IF NOT EXISTS idx_path_versions_path_recorded ON path_versions(path, recorded_at);
         """
     )
+    if "byte_offset" not in {row["name"] for row in db.execute("PRAGMA table_info(files)")}:
+        db.execute("ALTER TABLE files ADD COLUMN byte_offset INTEGER")
     db.commit()
     return db
 
@@ -951,9 +956,76 @@ def build_entry(source_root: Path, path: Path) -> Entry:
     )
 
 
+def motion_photo_pair(video: Entry, jpeg: Entry) -> bool:
+    if not 0 < video.size < jpeg.size:
+        return False
+    digest = hashlib.sha256()
+    with video.source.open("rb") as clip, jpeg.source.open("rb") as image:
+        image.seek(jpeg.size - video.size)
+        remaining = video.size
+        while remaining:
+            chunk = clip.read(min(remaining, 1024 * 1024))
+            if not chunk or chunk != image.read(len(chunk)):
+                return False
+            digest.update(chunk)
+            remaining -= len(chunk)
+        return not clip.read(1) and not image.read(1) and digest.hexdigest() == video.sha256
+
+
+def backup_entries(source: Path) -> Iterable[tuple[tuple[Entry, Entry | None], ...]]:
+    paired_jpegs: set[Path] = set()
+    for path in iter_files(source):
+        if path in paired_jpegs:
+            paired_jpegs.remove(path)
+            continue
+        entry = build_entry(source, path)
+        companion = path.with_name(path.name + ".jpg")
+        if path.suffix == ".MP" and entry.size and companion.is_file():
+            stat = companion.stat()
+            jpeg = build_entry(source, companion)
+            if motion_photo_pair(entry, jpeg):
+                after = companion.stat()
+                if (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ):
+                    raise DeepKeepError(f"motion photo changed while scanning: {companion}")
+                paired_jpegs.add(companion)
+                yield ((jpeg, None), (entry, jpeg))
+                continue
+        yield ((entry, None),)
+
+
+def scan_backup_entries(source: Path) -> Iterable[tuple[Entry, Entry | None, bool]]:
+    for group in backup_entries(source):
+        for index, (entry, jpeg) in enumerate(group):
+            yield entry, jpeg, index == len(group) - 1
+
+
+def count_motion_match(stats: dict[str, int], entry: Entry, jpeg: Entry | None) -> None:
+    if jpeg is not None:
+        stats["motion_files"] += 1
+        stats["motion_bytes"] += entry.size
+
+
+def link_motion_member(db: sqlite3.Connection, stage: StagedPack, video: Entry, jpeg: Entry) -> None:
+    video.byte_offset = jpeg.size - video.size
+    for item in reversed(stage.entries):
+        if item["sha256"] == jpeg.sha256:
+            video.member_path = item["member_path"]
+            video.member_pack_id = item.get("member_pack_id")
+            video.byte_offset += item.get("byte_offset") or 0
+            return
+    row = db.execute("SELECT pack_id, tar_path, byte_offset FROM files WHERE sha256 = ?", (jpeg.sha256,)).fetchone()
+    if row is None:
+        raise DeepKeepError(f"missing motion photo companion in catalog: {jpeg.rel_path}")
+    video.member_path = row["tar_path"]
+    video.member_pack_id = row["pack_id"]
+    video.byte_offset += row["byte_offset"] or 0
+
+
 def make_manifest(entries: list[Entry], created_at: str) -> dict[str, object]:
     return {
-        "format_version": 1,
+        "format_version": 2 if any(entry.byte_offset is not None for entry in entries) else 1,
         "created_at": created_at,
         "files": [entry.manifest() for entry in entries],
     }
@@ -967,9 +1039,22 @@ def write_tar(tar_path: Path, manifest: dict[str, object], entries: list[Entry],
         info.mtime = int(datetime.now(UTC).timestamp())
         tf.addfile(info, io.BytesIO(data))
         for entry in entries:
+            if entry.byte_offset is not None:
+                continue
             with entry.source.open("rb") as fh:
                 tarinfo = tf.gettarinfo(str(entry.source), arcname=entry.member_path)
                 tf.addfile(tarinfo, fileobj=ProgressReader(fh, on_progress or (lambda _: None)))
+    local_ranges = [entry for entry in entries if entry.byte_offset is not None and entry.member_pack_id is None]
+    if local_ranges:
+        members = {entry.member_path: entry for entry in entries if entry.byte_offset is None}
+        with tarfile.open(tar_path) as tf:
+            for member_path in {entry.member_path for entry in local_ranges}:
+                jpeg = members[member_path]
+                if pack_member_digest(tf, jpeg.manifest()) != jpeg.sha256:
+                    raise DeepKeepError(f"motion photo changed while packing: {jpeg.rel_path}")
+            for entry in local_ranges:
+                if pack_member_digest(tf, entry.manifest()) != entry.sha256:
+                    raise DeepKeepError(f"motion photo changed while packing: {entry.rel_path}")
 
 
 def pack_object_key(pack_id: str, created_at: str) -> str:
@@ -1237,17 +1322,14 @@ def commit_pack(db: sqlite3.Connection, stage: StagedPack) -> None:
         ),
     )
     for item in stage.entries:
-        db.execute(
-            "INSERT OR IGNORE INTO files(sha256, size, pack_id, tar_path) VALUES (?, ?, ?, ?)",
-            (item["sha256"], item["size"], stage.pack_id, item["member_path"]),
-        )
+        member_pack_id = store_pack_member(db, stage.pack_id, item)
         db.execute(
             "INSERT OR REPLACE INTO file_paths(path, sha256, mtime) VALUES (?, ?, ?)",
             (item["original_path"], item["sha256"], item.get("mtime")),
         )
         db.execute(
             "INSERT OR REPLACE INTO run_files(run_id, path, sha256, size, mtime, pack_id) VALUES (?, ?, ?, ?, ?, ?)",
-            (stage.run_id, item["original_path"], item["sha256"], item["size"], item.get("mtime"), stage.pack_id),
+            (stage.run_id, item["original_path"], item["sha256"], item["size"], item.get("mtime"), member_pack_id),
         )
         record_path_version(
             db,
@@ -1256,9 +1338,18 @@ def commit_pack(db: sqlite3.Connection, stage: StagedPack) -> None:
             mtime=item.get("mtime"),
             run_id=stage.run_id,
             recorded_at=stage.created_at,
-            pack_id=stage.pack_id,
+            pack_id=member_pack_id,
         )
     db.commit()
+
+
+def store_pack_member(db: sqlite3.Connection, pack_id: str, item: dict[str, object]) -> str:
+    member_pack_id = item.get("member_pack_id") or pack_id
+    db.execute(
+        "INSERT OR IGNORE INTO files(sha256, size, pack_id, tar_path, byte_offset) VALUES (?, ?, ?, ?, ?)",
+        (item["sha256"], item["size"], member_pack_id, item["member_path"], item.get("byte_offset")),
+    )
+    return member_pack_id
 
 
 def resume_pending(config: dict[str, object], db: sqlite3.Connection, backend: StorageBackend) -> int:
@@ -1308,7 +1399,7 @@ def seal_pack(config: dict[str, object], db: sqlite3.Connection, backend: Storag
     enc_path = state.enc_file()
     progress = PackProgress(pack_label, compact_backup=True)
     try:
-        with progress.build(sum(entry.size for entry in entries)) as build_progress:
+        with progress.build(sum(entry.size for entry in entries if entry.byte_offset is None)) as build_progress:
             write_tar(tar_path, manifest, entries, on_progress=build_progress.advance)
     except Exception as exc:
         raise wrap_error("pack build failed", exc) from exc
@@ -1372,18 +1463,20 @@ def backup_source(config: dict[str, object], source: Path, dry_run: bool = False
     next_pack_number = 1
     try:
         with ScanProgress(prescan["bytes_total_scanned"]) as scan_progress:
-            for path in iter_files(source):
-                entry = build_entry(source, path)
+            for entry, jpeg, end_of_group in scan_backup_entries(source):
                 scan_progress.advance(entry.size)
                 previous = current_path_row(db, entry.rel_path)
                 stats["files_scanned"] += 1
                 stats["bytes_total_scanned"] += entry.size
-                upsert_file_path(db, entry)
+                count_motion_match(stats, entry, jpeg)
                 if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
+                    upsert_file_path(db, entry)
                     handle_deduped_entry(db, run_id, started, stats, previous, entry)
-                    continue
-                current_size += append_new_entry(state, entry, stats, run_hashes)
-                if current_size >= target:
+                else:
+                    if jpeg is not None:
+                        link_motion_member(db, state, entry, jpeg)
+                    current_size += append_new_entry(state, entry, stats, run_hashes)
+                if end_of_group and current_size >= target:
                     state, next_pack_number = finalize_stage_pack(
                         config,
                         db,
@@ -1423,43 +1516,34 @@ def plan_backup(
     progress_total: int | None = None,
     progress_phase: str = "dedupe scan",
 ) -> dict[str, int]:
-    stats = {"files_scanned": 0, "files_new": 0, "files_deduped": 0, "bytes_new": 0, "bytes_total_scanned": 0, "packs_created": 0}
+    stats = empty_backup_stats()
     target = int(config["pack_size_mb"]) * 1024 * 1024
     current_size = 0
+    pack_has_entries = False
     run_hashes: set[str] = set(existing_hashes or set())
-    if progress_total is None:
-        for path in iter_files(source):
-            entry = build_entry(source, path)
+    with ScanProgress(progress_total, phase=progress_phase) if progress_total is not None else nullcontext() as progress:
+        for entry, jpeg, end_of_group in scan_backup_entries(source):
+            if progress is not None:
+                progress.advance(entry.size)
             stats["files_scanned"] += 1
             stats["bytes_total_scanned"] += entry.size
+            count_motion_match(stats, entry, jpeg)
             if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
                 stats["files_deduped"] += 1
-                continue
-            stats["files_new"] += 1
-            stats["bytes_new"] += entry.size
-            run_hashes.add(entry.sha256)
-            current_size += entry.size
-            if current_size >= target:
+            else:
+                stats["files_new"] += 1
+                run_hashes.add(entry.sha256)
+                pack_has_entries = True
+                if jpeg is None:
+                    stats["bytes_new"] += entry.size
+                    current_size += entry.size
+                else:
+                    stats["motion_bytes_saved"] += entry.size
+            if end_of_group and current_size >= target:
                 stats["packs_created"] += 1
                 current_size = 0
-    else:
-        with ScanProgress(progress_total, phase=progress_phase) as scan_progress:
-            for path in iter_files(source):
-                entry = build_entry(source, path)
-                scan_progress.advance(entry.size)
-                stats["files_scanned"] += 1
-                stats["bytes_total_scanned"] += entry.size
-                if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
-                    stats["files_deduped"] += 1
-                    continue
-                stats["files_new"] += 1
-                stats["bytes_new"] += entry.size
-                run_hashes.add(entry.sha256)
-                current_size += entry.size
-                if current_size >= target:
-                    stats["packs_created"] += 1
-                    current_size = 0
-    if current_size > 0:
+                pack_has_entries = False
+    if pack_has_entries:
         stats["packs_created"] += 1
     return stats
 
@@ -1477,7 +1561,10 @@ def pre_scan_source(config: dict[str, object], source: Path) -> dict[str, int]:
 
 
 def empty_backup_stats() -> dict[str, int]:
-    return {"files_scanned": 0, "files_new": 0, "files_deduped": 0, "bytes_new": 0, "bytes_total_scanned": 0, "packs_created": 0}
+    return dict.fromkeys(
+        ("files_scanned", "files_new", "files_deduped", "bytes_new", "bytes_total_scanned",
+         "packs_created", "motion_files", "motion_bytes", "motion_bytes_saved"), 0
+    )
 
 
 def start_backup_run(db: sqlite3.Connection, source: Path) -> tuple[str, str]:
@@ -1515,10 +1602,12 @@ def handle_deduped_entry(
 
 def append_new_entry(state: StagedPack, entry: Entry, stats: dict[str, int], run_hashes: set[str]) -> int:
     stats["files_new"] += 1
-    stats["bytes_new"] += entry.size
+    payload = entry.size if entry.byte_offset is None else 0
+    stats["bytes_new"] += payload
+    stats["motion_bytes_saved"] += entry.size - payload
     run_hashes.add(entry.sha256)
     state.append_entry(entry)
-    return entry.size
+    return payload
 
 
 def finalize_stage_pack(
@@ -1571,7 +1660,7 @@ def select_restore_rows(
     if as_of_run is None:
         rows = db.execute(
             """
-            SELECT fp.path, fp.mtime, fp.sha256, f.size, f.pack_id, f.tar_path, p.object_key
+            SELECT fp.path, fp.mtime, fp.sha256, f.size, f.pack_id, f.tar_path, f.byte_offset, p.object_key
             FROM file_paths fp
             JOIN files f ON f.sha256 = fp.sha256
             JOIN packs p ON p.pack_id = f.pack_id
@@ -1584,7 +1673,7 @@ def select_restore_rows(
             raise DeepKeepError(f"unknown run_id: {as_of_run}")
         rows = db.execute(
             """
-            SELECT pv.path, pv.mtime, pv.sha256, f.size, f.pack_id, f.tar_path, p.object_key
+            SELECT pv.path, pv.mtime, pv.sha256, f.size, f.pack_id, f.tar_path, f.byte_offset, p.object_key
             FROM path_versions pv
             JOIN backup_runs br ON br.run_id = pv.run_id
             JOIN files f ON f.sha256 = pv.sha256
@@ -1623,6 +1712,35 @@ def restore_pack_ready(backend: StorageBackend, object_key: str, progress: PackP
     return status
 
 
+@contextmanager
+def open_pack_member(tf: tarfile.TarFile, name: str, offset: int | None, size: int):
+    try:
+        info = tf.getmember(name)
+    except KeyError as exc:
+        raise DeepKeepError(f"missing member in pack: {name}") from exc
+    if not info.isfile():
+        raise DeepKeepError(f"invalid file member in pack: {name}")
+    start = offset if offset is not None else 0
+    if start < 0 or size < 0 or start + size > info.size or (offset is None and size != info.size):
+        raise DeepKeepError(f"invalid byte range in pack: {name}")
+    with tf.extractfile(info) as member:
+        member.seek(start)
+        yield member
+
+
+def pack_member_digest(tf: tarfile.TarFile, item: dict[str, object]) -> str:
+    remaining = int(item["size"])
+    digest = hashlib.sha256()
+    with open_pack_member(tf, str(item["member_path"]), item.get("byte_offset"), remaining) as member:
+        while remaining:
+            chunk = member.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise DeepKeepError(f"truncated member in pack: {item['member_path']}")
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest()
+
+
 def restore_one_target(
     tf: tarfile.TarFile,
     row: sqlite3.Row,
@@ -1639,10 +1757,8 @@ def restore_one_target(
         remove_existing_target(target)
     canonical = canonical_by_hash.get(row["sha256"])
     if canonical is None:
-        member = tf.extractfile(row["tar_path"])
-        if member is None:
-            raise DeepKeepError(f"missing member in pack: {row['tar_path']}")
-        data = member.read()
+        with open_pack_member(tf, row["tar_path"], row["byte_offset"], row["size"]) as member:
+            data = member.read(row["size"])
         digest = hashlib.sha256(data).hexdigest()
         if digest != row["sha256"]:
             raise DeepKeepError(f"hash mismatch while restoring {row['path']}")
@@ -1749,11 +1865,22 @@ def verify_pack(config: dict[str, object], pack_id: str) -> list[str]:
             manifest = read_manifest_from_tar(tar_path)
             with tarfile.open(tar_path) as tf:
                 for item in manifest["files"]:
-                    member = tf.extractfile(item["member_path"])
-                    if member is None:
-                        issues.append(f"missing member {item['member_path']}")
+                    try:
+                        external = item.get("member_pack_id")
+                        if external is None:
+                            digest = pack_member_digest(tf, item)
+                        else:
+                            parent = db.execute("SELECT object_key FROM packs WHERE pack_id = ?", (external,)).fetchone()
+                            if parent is None:
+                                raise DeepKeepError(f"missing referenced pack: {external}")
+                            parent_tar = Path(tmp) / Path(parent["object_key"]).name.removesuffix(".age")
+                            if not parent_tar.exists():
+                                parent_tar = fetch_pack(config, backend, parent["object_key"], Path(tmp))
+                            with tarfile.open(parent_tar) as parent_tf:
+                                digest = pack_member_digest(parent_tf, item)
+                    except DeepKeepError as exc:
+                        issues.append(f"{item['original_path']}: {exc}")
                         continue
-                    digest = hashlib.sha256(member.read()).hexdigest()
                     if digest != item["sha256"]:
                         issues.append(f"hash mismatch for {item['original_path']}")
         return issues
@@ -1769,8 +1896,8 @@ def rebuild_catalog(config: dict[str, object]) -> int:
         db.execute("DELETE FROM files")
         db.execute("DELETE FROM packs")
         db.execute("DELETE FROM path_versions")
-        db.commit()
         count = 0
+        ranges = []
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
             for key in backend.list_objects("packs"):
@@ -1784,19 +1911,27 @@ def rebuild_catalog(config: dict[str, object]) -> int:
                     (pack_id, key, created_at, "off", "age", 1, "rebuild"),
                 )
                 for item in manifest["files"]:
-                    db.execute(
-                        "INSERT OR IGNORE INTO files(sha256, size, pack_id, tar_path) VALUES (?, ?, ?, ?)",
-                        (item["sha256"], item["size"], pack_id, item["member_path"]),
-                    )
+                    if item.get("byte_offset") is None:
+                        store_pack_member(db, pack_id, item)
+                    else:
+                        ranges.append((pack_id, item))
                     db.execute(
                         "INSERT OR REPLACE INTO file_paths(path, sha256, mtime) VALUES (?, ?, ?)",
                         (item["original_path"], item["sha256"], item.get("mtime")),
                     )
                 count += 1
+            for pack_id, item in ranges:
+                member_pack_id = item.get("member_pack_id") or pack_id
+                if db.execute("SELECT 1 FROM packs WHERE pack_id = ?", (member_pack_id,)).fetchone() is None:
+                    raise DeepKeepError(f"missing referenced pack: {member_pack_id}")
+                store_pack_member(db, pack_id, item)
             db.execute("DELETE FROM run_files")
             db.execute("DELETE FROM path_versions")
             db.commit()
         return count
+    except BaseException:
+        db.rollback()
+        raise
     finally:
         close_db(db)
     
@@ -2169,6 +2304,9 @@ def backup(ctx: click.Context, dry_run: bool, source: Path) -> None:
         ("Estimated packs" if dry_run else "Packs used", str(stats["packs_created"])),
         ("New data", format_bytes(stats["bytes_new"])),
         ("New data bytes", str(stats["bytes_new"])),
+        ("Motion Photo matches", format_int(stats["motion_files"])),
+        ("Motion Photo matched data", f"{format_bytes(stats['motion_bytes'])} ({format_int(stats['motion_bytes'])} bytes)"),
+        ("Motion Photo payload saved", f"{format_bytes(stats['motion_bytes_saved'])} ({format_int(stats['motion_bytes_saved'])} bytes)"),
         ("Scanned data", format_bytes(stats["bytes_total_scanned"])),
         ("Scanned bytes", str(stats["bytes_total_scanned"])),
     ]

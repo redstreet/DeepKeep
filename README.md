@@ -14,6 +14,10 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
 
 - **Whole-file deduplication.** Scans files in a deterministic order and stores
   each unique SHA-256 once. The catalog tracks distinct paths with the same content.
+- **Motion Photo deduplication.** When a standalone `.MP` exactly matches the
+  tail of its companion `.MP.jpg`, DeepKeep stores the JPEG intact and records
+  where to recover the original `.MP` bytes. `backup --dry-run` shows matched
+  files, matched bytes, and the payload bytes the backup would save.
 - **Efficient pack uploads.** Groups new files into tar packs with a configurable
   target size, cutting per-object upload overhead. Files stay whole, so large files
   can push a pack past its target.
@@ -66,6 +70,20 @@ For command config selection:
 - set `DEEPKEEP_CONFIG=/path/to/deepkeep.yaml`
 
 If neither is set, DeepKeep defaults to `deepkeep.yaml` in the current directory.
+
+## Running Tests
+
+From the repository root, use Python 3.12 or later.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install click PyYAML rich pytest
+python -m pytest -q
+```
+
+The suite substitutes local test doubles for encryption and AWS calls. You can
+run it without AWS credentials, `age`, or `pass`.
 
 ## Encryption Setup
 
