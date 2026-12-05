@@ -348,7 +348,10 @@ def main(takeout: Path, android: Path, apply: bool) -> None:
     root = photos_root(takeout)
     console = Console(stderr=True)
     try:
-        click.echo(f"{'Applying changes to' if apply else 'Preview only for'} {root}")
+        if apply:
+            click.echo(f"Applying changes to {root}")
+        else:
+            click.echo(f"{click.style('Preview only', fg='yellow')} for {root}")
         for title, actions in plan_changes(root, android, console):
             click.echo(f"\n{title}")
             for action in actions:
