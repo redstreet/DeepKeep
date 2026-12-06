@@ -638,6 +638,9 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
     image = b"jpeg bytes" * 110_000 + clip
     jpeg = source / "photo.MP.jpg"
     jpeg.write_bytes(image)
+    jpeg_sidecar = source / "photo.MP.jpg.json"
+    if jpeg_already_archived:
+        jpeg_sidecar.write_bytes(b'{"jpeg":true}')
     runner = CliRunner()
 
     def invoke(*args):
@@ -649,7 +652,11 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
         invoke("backup", str(source))
     video = source / "photo.MP"
     video.write_bytes(clip)
-    os.utime(video, (1_700_000_000, 1_700_000_000))
+    sidecars = [source / ("photo.MP" + suffix) for suffix in (".json", ".supplemental-metadata.json")]
+    for sidecar in sidecars:
+        sidecar.write_bytes(b"{}")
+    if not jpeg_already_archived:
+        jpeg_sidecar.write_bytes(b'{"jpeg":true}')
     loaded = config_module.load_config(config)
     catalog = Path(loaded["catalog_path"])
     before = catalog.read_bytes() if catalog.exists() else None
@@ -658,36 +665,38 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
     assert "Motion Photo payload saved" in invoke("backup", "--dry-run", str(source))
     preview = backup_ops.backup_source(loaded, source, dry_run=True)
     assert preview["motion_files"] == 1
-    assert preview["motion_bytes"] == preview["motion_bytes_saved"] == len(clip)
+    assert preview["motion_sidecars"] == 2
+    assert preview["motion_bytes"] == len(clip)
+    assert preview["motion_bytes_saved"] == len(clip) + 4
     assert (catalog.read_bytes() if catalog.exists() else None) == before
     assert set(storage.rglob("*")) == objects
     assert set(Path(loaded["work_root"]).rglob("*")) == work
     assert backup_ops.backup_source(loaded, source) == preview
-    expected_packs = 2 if jpeg_already_archived else 1
-    assert len(list(storage.rglob("pack-*.age"))) == expected_packs
+    if jpeg_already_archived:
+        assert preview["packs_created"] == 0
+    assert len(list(storage.rglob("pack-*.age"))) == 2
     members = []
     for pack in storage.rglob("pack-*.age"):
         with tarfile.open(pack) as tf:
             members.extend(tf.getnames())
     assert members.count("files/photo.MP.jpg") == 1
     assert "files/photo.MP" not in members
-    assert db_rows(config, "SELECT byte_offset FROM files WHERE byte_offset IS NOT NULL")[0][0] == len(image) - len(clip)
+    assert {row[0] for row in db_rows(config, "SELECT path FROM file_paths")} == {jpeg.name, jpeg_sidecar.name}
+    assert db_rows(config, "SELECT byte_offset FROM files WHERE byte_offset IS NOT NULL") == []
+    assert all(path.exists() for path in [video, *sidecars])
     repeat = backup_ops.backup_source(loaded, source, dry_run=True)
     assert repeat["motion_files"] == 1
-    assert repeat["motion_bytes_saved"] == 0
+    assert repeat["packs_created"] == 0
 
     for (pack_id,) in db_rows(config, "SELECT pack_id FROM packs"):
         invoke("verify-pack", pack_id)
-    dest = tmp_path / "video-only"
-    invoke("restore", "--dest", str(dest), "photo.MP", "--as-of-run",
-           db_rows(config, "SELECT run_id FROM path_versions WHERE path='photo.MP'")[0][0])
-    assert (dest / video.name).read_bytes() == clip
-    assert int((dest / video.name).stat().st_mtime) == 1_700_000_000
     catalog.unlink()
     invoke("rebuild-catalog")
     dest = tmp_path / "both"
     invoke("restore", "--dest", str(dest), "--all")
-    assert (dest / video.name).read_bytes() == clip
+    assert not (dest / video.name).exists()
+    assert all(not (dest / path.name).exists() for path in sidecars)
+    assert (dest / jpeg_sidecar.name).read_bytes() == jpeg_sidecar.read_bytes()
     assert (dest / jpeg.name).read_bytes() == image
 
 
@@ -696,10 +705,12 @@ def test_motion_photo_nonmatches_are_stored(fake_crypto, repo, clip):
     source, storage, config = repo
     (source / "photo.MP").write_bytes(clip)
     (source / "photo.MP.jpg").write_bytes(b"jpeg and different video")
+    (source / "photo.MP.json").write_bytes(b"{}")
     stats = backup_ops.backup_source(config_module.load_config(config), source)
     assert stats["motion_files"] == stats["motion_bytes_saved"] == 0
     with tarfile.open(next(storage.rglob("pack-*.age"))) as tf:
         assert tf.extractfile("files/photo.MP").read() == clip
+        assert tf.extractfile("files/photo.MP.json").read() == b"{}"
 
 
 def test_motion_photo_rejects_invalid_range(tmp_path):
@@ -713,7 +724,7 @@ def test_motion_photo_rejects_invalid_range(tmp_path):
             packs.pack_member_digest(tf, {"member_path": info.name, "byte_offset": 3, "size": 2})
 
 
-def test_motion_photo_range_survives_interrupted_upload(fake_crypto, repo, tmp_path, monkeypatch):
+def test_motion_photo_backup_resumes_interrupted_upload(fake_crypto, repo, tmp_path, monkeypatch):
     source, storage, config = repo
     (source / "photo.MP").write_bytes(b"video")
     (source / "photo.MP.jpg").write_bytes(b"jpeg video")
@@ -731,8 +742,9 @@ def test_motion_photo_range_survives_interrupted_upload(fake_crypto, repo, tmp_p
     assert stats["files_new"] == 0
     assert len(list(storage.rglob("pack-*.age"))) == 1
     dest = tmp_path / "resumed"
-    assert restore_ops.restore_prefixes(loaded, (), dest, restore_all=True) == (2, 0)
-    assert (dest / "photo.MP").read_bytes() == b"video"
+    assert restore_ops.restore_prefixes(loaded, (), dest, restore_all=True) == (1, 0)
+    assert (dest / "photo.MP.jpg").read_bytes() == b"jpeg video"
+    assert not (dest / "photo.MP").exists()
 
 
 def test_motion_photo_already_archived_video_has_no_savings(fake_crypto, repo):

@@ -16,6 +16,7 @@ class Entry:
     mtime: str
     byte_offset: int | None = None
     member_pack_id: str | None = None
+    verify_on_pack: bool = False
 
     def manifest(self) -> dict[str, object]:
         return {
@@ -85,6 +86,7 @@ class StagedPack:
                 mtime=str(item["mtime"]),
                 byte_offset=item.get("byte_offset"),
                 member_pack_id=item.get("member_pack_id"),
+                verify_on_pack=item.get("verify_on_pack", False),
             )
             for item in self.entries
         ]
@@ -94,5 +96,6 @@ class StagedPack:
             {
                 "source": str(entry.source),
                 **entry.manifest(),
+                **({"verify_on_pack": True} if entry.verify_on_pack else {}),
             }
         )

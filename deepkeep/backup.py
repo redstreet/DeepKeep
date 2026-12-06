@@ -68,15 +68,20 @@ def motion_photo_pair(video: Entry, jpeg: Entry) -> bool:
     )
 
 
-def backup_entries(source: Path) -> Iterable[tuple[tuple[Entry, Entry | None], ...]]:
-    paired_jpegs: set[Path] = set()
+def scan_backup_entries(source: Path) -> Iterable[tuple[Entry, bool]]:
+    covered_sidecars: set[Path] = set()
+    matched_jpegs: dict[Path, Entry] = {}
     for path in iter_files(source):
-        if path in paired_jpegs:
-            paired_jpegs.remove(path)
+        if path in matched_jpegs:
+            yield matched_jpegs.pop(path), False
             continue
         entry = build_entry(source, path)
+        if path in covered_sidecars:
+            covered_sidecars.remove(path)
+            yield entry, True
+            continue
         companion = path.with_name(path.name + ".jpg")
-        if path.suffix == ".MP" and entry.size and companion.is_file():
+        if path.suffix.lower() == ".mp" and entry.size and companion.is_file():
             stat = companion.stat()
             jpeg = build_entry(source, companion)
             if motion_photo_pair(entry, jpeg):
@@ -85,38 +90,25 @@ def backup_entries(source: Path) -> Iterable[tuple[tuple[Entry, Entry | None], .
                     after.st_size, after.st_mtime_ns, after.st_ctime_ns
                 ):
                     raise DeepKeepError(f"motion photo changed while scanning: {companion}")
-                paired_jpegs.add(companion)
-                yield ((jpeg, None), (entry, jpeg))
+                jpeg.verify_on_pack = True
+                matched_jpegs[companion] = jpeg
+                for suffix in (".json", ".supplemental-metadata.json"):
+                    sidecar = path.with_name(path.name + suffix)
+                    if sidecar.is_file():
+                        covered_sidecars.add(sidecar)
+                yield entry, True
                 continue
-        yield ((entry, None),)
+        yield entry, False
 
 
-def scan_backup_entries(source: Path) -> Iterable[tuple[Entry, Entry | None, bool]]:
-    for group in backup_entries(source):
-        for index, (entry, jpeg) in enumerate(group):
-            yield entry, jpeg, index == len(group) - 1
-
-
-def count_motion_match(stats: dict[str, int], entry: Entry, jpeg: Entry | None) -> None:
-    if jpeg is not None:
+def count_motion_skip(stats: dict[str, int], entry: Entry, already_stored: bool) -> None:
+    if entry.source.suffix.lower() == ".mp":
         stats["motion_files"] += 1
         stats["motion_bytes"] += entry.size
-
-
-def link_motion_member(db: sqlite3.Connection, stage: StagedPack, video: Entry, jpeg: Entry) -> None:
-    video.byte_offset = jpeg.size - video.size
-    for item in reversed(stage.entries):
-        if item["sha256"] == jpeg.sha256:
-            video.member_path = item["member_path"]
-            video.member_pack_id = item.get("member_pack_id")
-            video.byte_offset += item.get("byte_offset") or 0
-            return
-    row = db.execute("SELECT pack_id, tar_path, byte_offset FROM files WHERE sha256 = ?", (jpeg.sha256,)).fetchone()
-    if row is None:
-        raise DeepKeepError(f"missing motion photo companion in catalog: {jpeg.rel_path}")
-    video.member_path = row["tar_path"]
-    video.member_pack_id = row["pack_id"]
-    video.byte_offset += row["byte_offset"] or 0
+    else:
+        stats["motion_sidecars"] += 1
+    if not already_stored:
+        stats["motion_bytes_saved"] += entry.size
 
 
 def read_stage(path: Path) -> StagedPack:
@@ -258,20 +250,21 @@ def backup_source(config: dict[str, object], source: Path, dry_run: bool = False
     next_pack_number = 1
     try:
         with ScanProgress(prescan["bytes_total_scanned"]) as scan_progress:
-            for entry, jpeg, end_of_group in scan_backup_entries(source):
+            for entry, omitted in scan_backup_entries(source):
                 scan_progress.advance(entry.size)
-                previous = current_path_row(db, entry.rel_path)
                 stats["files_scanned"] += 1
                 stats["bytes_total_scanned"] += entry.size
-                count_motion_match(stats, entry, jpeg)
-                if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
+                stored = entry.sha256 in run_hashes or has_hash(db, entry.sha256)
+                if omitted:
+                    count_motion_skip(stats, entry, stored)
+                    continue
+                if stored:
+                    previous = current_path_row(db, entry.rel_path)
                     upsert_file_path(db, entry)
                     handle_deduped_entry(db, run_id, started, stats, previous, entry)
                 else:
-                    if jpeg is not None:
-                        link_motion_member(db, state, entry, jpeg)
                     current_size += append_new_entry(state, entry, stats, run_hashes)
-                if end_of_group and current_size >= target:
+                if current_size >= target:
                     state, next_pack_number = finalize_stage_pack(
                         config,
                         db,
@@ -317,24 +310,24 @@ def plan_backup(
     pack_has_entries = False
     run_hashes: set[str] = set(existing_hashes or set())
     with ScanProgress(progress_total, phase=progress_phase) if progress_total is not None else nullcontext() as progress:
-        for entry, jpeg, end_of_group in scan_backup_entries(source):
+        for entry, omitted in scan_backup_entries(source):
             if progress is not None:
                 progress.advance(entry.size)
             stats["files_scanned"] += 1
             stats["bytes_total_scanned"] += entry.size
-            count_motion_match(stats, entry, jpeg)
-            if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
+            stored = entry.sha256 in run_hashes or has_hash(db, entry.sha256)
+            if omitted:
+                count_motion_skip(stats, entry, stored)
+                continue
+            if stored:
                 stats["files_deduped"] += 1
             else:
                 stats["files_new"] += 1
                 run_hashes.add(entry.sha256)
                 pack_has_entries = True
-                if jpeg is None:
-                    stats["bytes_new"] += entry.size
-                    current_size += entry.size
-                else:
-                    stats["motion_bytes_saved"] += entry.size
-            if end_of_group and current_size >= target:
+                stats["bytes_new"] += entry.size
+                current_size += entry.size
+            if current_size >= target:
                 stats["packs_created"] += 1
                 current_size = 0
                 pack_has_entries = False
@@ -358,7 +351,7 @@ def pre_scan_source(config: dict[str, object], source: Path) -> dict[str, int]:
 def empty_backup_stats() -> dict[str, int]:
     return dict.fromkeys(
         ("files_scanned", "files_new", "files_deduped", "bytes_new", "bytes_total_scanned",
-         "packs_created", "motion_files", "motion_bytes", "motion_bytes_saved"), 0
+         "packs_created", "motion_files", "motion_bytes", "motion_sidecars", "motion_bytes_saved"), 0
     )
 
 
@@ -386,12 +379,10 @@ def handle_deduped_entry(
 
 def append_new_entry(state: StagedPack, entry: Entry, stats: dict[str, int], run_hashes: set[str]) -> int:
     stats["files_new"] += 1
-    payload = entry.size if entry.byte_offset is None else 0
-    stats["bytes_new"] += payload
-    stats["motion_bytes_saved"] += entry.size - payload
+    stats["bytes_new"] += entry.size
     run_hashes.add(entry.sha256)
     state.append_entry(entry)
-    return payload
+    return entry.size
 
 
 def finalize_stage_pack(

@@ -15,9 +15,11 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
 - **Whole-file deduplication.** Scans files in a deterministic order and stores
   each unique SHA-256 once. The catalog tracks distinct paths with the same content.
 - **Motion Photo deduplication.** When a standalone `.MP` exactly matches the
-  tail of its companion `.MP.jpg`, DeepKeep stores the JPEG intact and records
-  where to recover the original `.MP` bytes. `backup --dry-run` shows matched
-  files, matched bytes, and the payload bytes the backup would save.
+  tail of its companion `.MP.jpg`, DeepKeep stores the JPEG intact and omits the
+  standalone clip and its `.MP.json` or `.MP.supplemental-metadata.json` sidecars
+  from new backups. The JPEG's own metadata is retained. `backup --dry-run` shows
+  the files omitted and estimated payload savings. Previously archived clips
+  and sidecars remain restorable.
 - **Efficient pack uploads.** Groups new files into tar packs with a configurable
   target size, cutting per-object upload overhead. Files stay whole, so large files
   can push a pack past its target.

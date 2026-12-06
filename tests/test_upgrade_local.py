@@ -84,6 +84,7 @@ def test_backup_upgrade_extension_and_rebuild(archive, tmp_path):
     invoke, source, backend, catalog = archive
     (source / "plain.txt").write_bytes(b"original")
     (source / "motion.MP").write_bytes(b"clip")
+    (source / "motion.MP.json").write_bytes(b'{"clip":true}')
     (source / "motion.MP.jpg").write_bytes(b"jpeg clip")
     expected = inventory(source)
     invoke("backup", source, legacy=True)

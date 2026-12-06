@@ -51,9 +51,13 @@ def write_tar(tar_path: Path, manifest: dict[str, object], entries: list[Entry],
                 tarinfo = tf.gettarinfo(str(entry.source), arcname=entry.member_path)
                 tf.addfile(tarinfo, fileobj=ProgressReader(fh, on_progress or (lambda _: None)))
     local_ranges = [entry for entry in entries if entry.byte_offset is not None and entry.member_pack_id is None]
-    if local_ranges:
+    verified = [entry for entry in entries if entry.verify_on_pack]
+    if local_ranges or verified:
         members = {entry.member_path: entry for entry in entries if entry.byte_offset is None}
         with tarfile.open(tar_path) as tf:
+            for entry in verified:
+                if pack_member_digest(tf, entry.manifest()) != entry.sha256:
+                    raise DeepKeepError(f"motion photo changed while packing: {entry.rel_path}")
             for member_path in {entry.member_path for entry in local_ranges}:
                 jpeg = members[member_path]
                 if pack_member_digest(tf, jpeg.manifest()) != jpeg.sha256:
