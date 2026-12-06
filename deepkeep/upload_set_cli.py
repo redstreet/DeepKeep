@@ -1,4 +1,4 @@
-"""Takeout command line interface."""
+"""Upload set preparation command line interface."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import click
 from pathlib import Path
 from rich.console import Console
 
-from .takeout import STAGES, apply_action, photos_root, plan_changes
-from .takeout_progress import stage
+from .upload_set import STAGES, apply_action, photos_root, plan_changes
+from .upload_set_progress import stage
 
 
 def list_stages(ctx: click.Context, _param: click.Parameter, value: bool) -> None:

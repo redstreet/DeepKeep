@@ -1,4 +1,4 @@
-"""Takeout operations."""
+"""Plan and apply changes to a set of files for upload."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from rich.console import Console
 
 from .dedupe import sha256_file as digest_file, matches_tail
-from .takeout_progress import stage
+from .upload_set_progress import stage
 
 YEAR = re.compile(r"Photos from \d{4}")
 STAGES = {

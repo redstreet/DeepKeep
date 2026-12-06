@@ -144,7 +144,8 @@ def test_resume_pre_refactor_staged_pack(archive, tmp_path):
     assert inventory(tmp_path / "resumed") == inventory(source)
 
 
-def test_takeout_launcher_preview_and_apply(tmp_path):
+@pytest.mark.parametrize("launcher", ["prepare_upload_set.py", "prepare_takeout.py"])
+def test_upload_set_launcher_preview_and_apply(tmp_path, launcher):
     takeout = tmp_path / "Takeout"
     takeout.mkdir()
     phone = tmp_path / "phone"
@@ -154,7 +155,7 @@ def test_takeout_launcher_preview_and_apply(tmp_path):
     jpeg = takeout / "motion.MP.jpg"
     jpeg.write_bytes(b"jpeg clip")
     (phone / "new.jpg").write_bytes(b"new")
-    command = [sys.executable, str(ROOT / "prepare_takeout.py"), str(takeout), str(phone)]
+    command = [sys.executable, str(ROOT / launcher), str(takeout), str(phone)]
     preview = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True, check=True)
     assert "REMOVE motion.MP" in preview.stdout
     assert video.read_bytes() == b"clip"

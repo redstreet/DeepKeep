@@ -73,13 +73,14 @@ For command config selection:
 
 If neither is set, DeepKeep defaults to `deepkeep.yaml` in the current directory.
 
-## Preparing Google Photos Takeout
+## Preparing an Upload Set
 
-`prepare_takeout.py` is a separate Click command. From the repository root:
+`prepare_upload_set.py` prepares a set of files you can copy to a Pixel 5
+for upload to Google Photos. From the repository root:
 
 ```bash
-python prepare_takeout.py /path/to/Takeout /path/to/Android
-python prepare_takeout.py /path/to/Takeout /path/to/Android --apply
+python prepare_upload_set.py /path/to/Takeout /path/to/Android
+python prepare_upload_set.py /path/to/Takeout /path/to/Android --apply
 ```
 
 The first command previews each change and its reason. `--apply` modifies the
@@ -113,7 +114,7 @@ the cleanup passes alone. You can rerun preview or apply. Each run plans from th
 current files, so Android additions can become eligible for cleanup on a later
 run.
 
-Run `python prepare_takeout.py --list` to see the numbered stages. Use
+Run `python prepare_upload_set.py --list` to see the numbered stages. Use
 `--skip 1,2` with either preview or `--apply` to skip sidecar removal and
 album deduplication. Stage 6 is the final empty-album cleanup. Cleanup at the
 end of stage 2 is part of stage 2.
@@ -143,10 +144,11 @@ python -m pytest -q tests/test_upgrade_local.py
 
 ## Code Layout
 
-Run `deepkeep.py` and `prepare_takeout.py` alongside the `deepkeep/` package.
-The launcher scripts delegate to Click commands in `cli.py` and `takeout_cli.py`.
+Run `deepkeep.py` and `prepare_upload_set.py` alongside the `deepkeep/` package.
+The launchers delegate to Click commands in `cli.py` and `upload_set_cli.py`.
+The old `prepare_takeout.py` launcher remains an alias.
 
-- Start with `backup.py`, `restore.py`, or `takeout.py` to debug a workflow.
+- Start with `backup.py`, `restore.py`, or `upload_set.py` to debug a workflow.
 - `catalog.py` owns SQLite. `snapshots.py` uploads catalog copies.
 - `storage.py` handles backend I/O, `crypto.py` wraps encryption tools, and
   `packs.py` reads and writes archive members.

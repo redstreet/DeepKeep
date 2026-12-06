@@ -1,4 +1,4 @@
-"""Takeout terminal progress."""
+"""Terminal progress for upload set preparation."""
 
 from __future__ import annotations
 
