@@ -101,14 +101,18 @@ def scan_backup_entries(source: Path) -> Iterable[tuple[Entry, bool]]:
         yield entry, False
 
 
-def count_motion_skip(stats: dict[str, int], entry: Entry, already_stored: bool) -> None:
+def count_motion_skip(stats: dict[str, int], entry: Entry) -> None:
     if entry.source.suffix.lower() == ".mp":
         stats["motion_files"] += 1
         stats["motion_bytes"] += entry.size
     else:
         stats["motion_sidecars"] += 1
-    if not already_stored:
-        stats["motion_bytes_saved"] += entry.size
+        stats["motion_sidecar_bytes"] += entry.size
+
+
+def count_duplicate(stats: dict[str, int], entry: Entry) -> None:
+    stats["files_deduped"] += 1
+    stats["bytes_deduped"] += entry.size
 
 
 def read_stage(path: Path) -> StagedPack:
@@ -254,11 +258,10 @@ def backup_source(config: dict[str, object], source: Path, dry_run: bool = False
                 scan_progress.advance(entry.size)
                 stats["files_scanned"] += 1
                 stats["bytes_total_scanned"] += entry.size
-                stored = entry.sha256 in run_hashes or has_hash(db, entry.sha256)
                 if omitted:
-                    count_motion_skip(stats, entry, stored)
+                    count_motion_skip(stats, entry)
                     continue
-                if stored:
+                if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
                     previous = current_path_row(db, entry.rel_path)
                     upsert_file_path(db, entry)
                     handle_deduped_entry(db, run_id, started, stats, previous, entry)
@@ -315,12 +318,11 @@ def plan_backup(
                 progress.advance(entry.size)
             stats["files_scanned"] += 1
             stats["bytes_total_scanned"] += entry.size
-            stored = entry.sha256 in run_hashes or has_hash(db, entry.sha256)
             if omitted:
-                count_motion_skip(stats, entry, stored)
+                count_motion_skip(stats, entry)
                 continue
-            if stored:
-                stats["files_deduped"] += 1
+            if entry.sha256 in run_hashes or has_hash(db, entry.sha256):
+                count_duplicate(stats, entry)
             else:
                 stats["files_new"] += 1
                 run_hashes.add(entry.sha256)
@@ -350,8 +352,9 @@ def pre_scan_source(config: dict[str, object], source: Path) -> dict[str, int]:
 
 def empty_backup_stats() -> dict[str, int]:
     return dict.fromkeys(
-        ("files_scanned", "files_new", "files_deduped", "bytes_new", "bytes_total_scanned",
-         "packs_created", "motion_files", "motion_bytes", "motion_sidecars", "motion_bytes_saved"), 0
+        ("files_scanned", "files_new", "files_deduped", "bytes_new", "bytes_deduped",
+         "bytes_total_scanned", "packs_created", "motion_files", "motion_bytes",
+         "motion_sidecars", "motion_sidecar_bytes"), 0
     )
 
 
@@ -363,7 +366,7 @@ def handle_deduped_entry(
     previous: sqlite3.Row | None,
     entry: Entry,
 ) -> None:
-    stats["files_deduped"] += 1
+    count_duplicate(stats, entry)
     if should_record_path_version(previous, entry):
         blob = lookup_file_blob(db, entry.sha256)
         record_path_version(

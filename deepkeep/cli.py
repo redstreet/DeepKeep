@@ -275,27 +275,29 @@ def backup(ctx: click.Context, dry_run: bool, source: Path) -> None:
     started_at = datetime.now().astimezone()
     console.print(f"Started: {format_local_timestamp(started_at)}")
     stats = backup_source(config, source.resolve(), dry_run=dry_run)
-    table = Table(title="Backup Summary")
-    table.add_column("Metric")
-    table.add_column("Value", justify="right")
+    title = "Backup Summary (dry run)" if dry_run else "Backup Summary"
+    table = Table(title=title)
+    table.add_column("Outcome")
+    table.add_column("Files", justify="right")
+    table.add_column("Source size", justify="right")
     rows = [
-        ("Mode", "dry run" if dry_run else "backup"),
-        ("Files scanned", str(stats["files_scanned"])),
-        ("Files to back up", str(stats["files_new"])),
-        ("Files deduped", str(stats["files_deduped"])),
-        ("Estimated packs" if dry_run else "Packs used", str(stats["packs_created"])),
-        ("New data", format_bytes(stats["bytes_new"])),
-        ("New data bytes", str(stats["bytes_new"])),
-        ("Motion Photo clips omitted", format_int(stats["motion_files"])),
-        ("Motion Photo sidecars omitted", format_int(stats["motion_sidecars"])),
-        ("Motion Photo matched data", f"{format_bytes(stats['motion_bytes'])} ({format_int(stats['motion_bytes'])} bytes)"),
-        ("Motion Photo payload saved", f"{format_bytes(stats['motion_bytes_saved'])} ({format_int(stats['motion_bytes_saved'])} bytes)"),
-        ("Scanned data", format_bytes(stats["bytes_total_scanned"])),
-        ("Scanned bytes", str(stats["bytes_total_scanned"])),
+        ("Source scanned", "files_scanned", "bytes_total_scanned"),
+        ("To back up" if dry_run else "Backed up", "files_new", "bytes_new"),
+        ("Whole-file duplicates", "files_deduped", "bytes_deduped"),
+        ("Motion Photo clips omitted", "motion_files", "motion_bytes"),
+        ("Motion Photo sidecars omitted", "motion_sidecars", "motion_sidecar_bytes"),
     ]
-    for key, value in rows:
-        table.add_row(key, value)
+    for index, (label, files_key, bytes_key) in enumerate(rows):
+        table.add_row(label, format_int(stats[files_key]), format_bytes(stats[bytes_key]),
+                      style="bold" if index == 0 else None, end_section=index == 0)
     console.print(table)
+    scanned = stats["bytes_total_scanned"]
+    avoided = scanned - stats["bytes_new"]
+    percent = avoided / scanned * 100 if scanned else 0
+    packs_label = "Estimated packs" if dry_run else "Packs used"
+    console.print(f"Payload avoided: {format_bytes(avoided)} ({percent:.1f}%)")
+    console.print(f"{packs_label}: {format_int(stats['packs_created'])}")
+    console.print("Sizes are logical file bytes before packing and encryption.", style="dim")
     completed_at = datetime.now().astimezone()
     mode_label = "dry run" if dry_run else "backup"
     console.print(f"Completed: {format_local_timestamp(completed_at)}  total time taken for {mode_label}: {format_duration((completed_at - started_at).total_seconds())}")

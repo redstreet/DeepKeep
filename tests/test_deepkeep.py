@@ -517,11 +517,10 @@ def test_backup_dry_run_is_non_mutating_and_human_readable(fake_crypto, repo: tu
 
     result = CliRunner().invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
     assert result.exit_code == 0, result.output
-    assert "Mode" in result.output
     assert "dry run" in result.output
-    assert "Files to back up" in result.output
-    assert "New data" in result.output
-    assert "B" in result.output
+    assert "To back up" in result.output
+    assert "Source size" in result.output
+    assert "9 B" in result.output
     assert "Dry run: scanning source size..." in result.output
     assert "Dry run: hashing files and checking catalog dedupe..." in result.output
 
@@ -542,15 +541,32 @@ def test_backup_dry_run_handles_empty_source(fake_crypto, repo: tuple[Path, Path
     assert result.exit_code == 0, result.output
     assert "Dry run: scanning source size..." in result.output
     assert "Dry run: hashing files and checking catalog dedupe..." in result.output
-    assert "Files scanned" in result.output
+    assert "Source scanned" in result.output
+    assert "Payload avoided: 0 B (0.0%)" in result.output
+    assert "Estimated packs: 0" in result.output
     assert db_rows(config, "SELECT * FROM backup_runs") == []
     assert list(storage.rglob("*")) == []
 
 
-def test_backup_dry_run_matches_real_backup_stats(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
+def test_backup_summary_reconciles_in_dry_run_and_backup(fake_crypto, repo, monkeypatch):
     source, _, config = repo
-    (source / "a.txt").write_text("one")
-    (source / "b.txt").write_text("two")
+    files = {
+        "a.txt": b"one",
+        "b.txt": b"one",
+        "photo.MP": b"clip",
+        "photo.MP.jpg": b"jpeg clip",
+        "photo.MP.json": b"{}",
+    }
+    for name, data in files.items():
+        (source / name).write_bytes(data)
+    summaries = []
+
+    def collect_stats(*args, **kwargs):
+        stats = backup_ops.backup_source(*args, **kwargs)
+        summaries.append(stats)
+        return stats
+
+    monkeypatch.setattr(commands, "backup_source", collect_stats)
     runner = CliRunner()
 
     dry = runner.invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
@@ -558,11 +574,24 @@ def test_backup_dry_run_matches_real_backup_stats(fake_crypto, repo: tuple[Path,
     real = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert real.exit_code == 0, real.output
 
-    assert "Files to back up" in dry.output
-    assert "2" in dry.output
-    row = db_rows(config, "SELECT files_new, packs_created FROM backup_runs ORDER BY started_at DESC")[0]
-    assert row[0] == 2
-    assert row[1] == 1
+    assert summaries[0] == summaries[1]
+    for result, payload_label in [(dry, "To back up"), (real, "Backed up")]:
+        assert all(label in result.output for label in ("Outcome", "Files", "Source size"))
+        rows = {}
+        for line in result.output.splitlines():
+            if line.startswith("│"):
+                label, count, size = (value.strip() for value in line.strip("│").split("│"))
+                rows[label] = [count, size]
+        assert rows == {
+            "Source scanned": ["5", "21 B"],
+            payload_label: ["2", "12 B"],
+            "Whole-file duplicates": ["1", "3 B"],
+            "Motion Photo clips omitted": ["1", "4 B"],
+            "Motion Photo sidecars omitted": ["1", "2 B"],
+        }
+        assert "Payload avoided: 9 B (42.9%)" in result.output
+    assert "Estimated packs: 1" in dry.output
+    assert "Packs used: 1" in real.output
 
 
 def test_dry_run_does_not_bind_backend_identity(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
@@ -662,12 +691,12 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
     before = catalog.read_bytes() if catalog.exists() else None
     objects = set(storage.rglob("*"))
     work = set(Path(loaded["work_root"]).rglob("*"))
-    assert "Motion Photo payload saved" in invoke("backup", "--dry-run", str(source))
+    assert "Motion Photo sidecars omitted" in invoke("backup", "--dry-run", str(source))
     preview = backup_ops.backup_source(loaded, source, dry_run=True)
     assert preview["motion_files"] == 1
     assert preview["motion_sidecars"] == 2
     assert preview["motion_bytes"] == len(clip)
-    assert preview["motion_bytes_saved"] == len(clip) + 4
+    assert preview["motion_sidecar_bytes"] == 4
     assert (catalog.read_bytes() if catalog.exists() else None) == before
     assert set(storage.rglob("*")) == objects
     assert set(Path(loaded["work_root"]).rglob("*")) == work
@@ -707,7 +736,7 @@ def test_motion_photo_nonmatches_are_stored(fake_crypto, repo, clip):
     (source / "photo.MP.jpg").write_bytes(b"jpeg and different video")
     (source / "photo.MP.json").write_bytes(b"{}")
     stats = backup_ops.backup_source(config_module.load_config(config), source)
-    assert stats["motion_files"] == stats["motion_bytes_saved"] == 0
+    assert stats["motion_files"] == stats["motion_sidecars"] == 0
     with tarfile.open(next(storage.rglob("pack-*.age"))) as tf:
         assert tf.extractfile("files/photo.MP").read() == clip
         assert tf.extractfile("files/photo.MP.json").read() == b"{}"
@@ -747,7 +776,7 @@ def test_motion_photo_backup_resumes_interrupted_upload(fake_crypto, repo, tmp_p
     assert not (dest / "photo.MP").exists()
 
 
-def test_motion_photo_already_archived_video_has_no_savings(fake_crypto, repo):
+def test_motion_photo_already_archived_video_is_counted_as_omitted(fake_crypto, repo):
     source, _, config = repo
     (source / "photo.MP").write_bytes(b"video")
     loaded = config_module.load_config(config)
@@ -756,7 +785,8 @@ def test_motion_photo_already_archived_video_has_no_savings(fake_crypto, repo):
     stats = backup_ops.backup_source(loaded, source)
     assert stats["motion_files"] == 1
     assert stats["motion_bytes"] == 5
-    assert stats["motion_bytes_saved"] == 0
+    assert stats["files_deduped"] == stats["bytes_deduped"] == 0
+    assert stats["bytes_total_scanned"] == stats["bytes_new"] + stats["motion_bytes"]
     assert stats["bytes_new"] == len(b"jpeg video")
     assert all(row[0] is None for row in db_rows(config, "SELECT byte_offset FROM files"))
 
