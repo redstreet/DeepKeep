@@ -38,16 +38,15 @@ class DeepKeepCLI(click.Group):
             raise click.ClickException(str(exc)) from exc
 
 
-def format_bytes(value: int) -> str:
-    units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
-    size = float(value)
-    for unit in units:
-        if size < 1024.0 or unit == units[-1]:
-            if unit == "B":
-                return f"{int(size)} {unit}"
-            return f"{size:.2f} {unit}"
-        size /= 1024.0
-    return f"{value} B"
+def format_bytes(value: int, *, reference: int) -> str:
+    scale = 1
+    unit = "B"
+    for larger_unit in ("KiB", "MiB", "GiB", "TiB", "PiB"):
+        if reference < scale * 1024:
+            break
+        scale *= 1024
+        unit = larger_unit
+    return f"{value} B" if scale == 1 else f"{value / scale:.2f} {unit}"
 
 
 def format_local_timestamp(moment: datetime | None = None) -> str:
@@ -287,15 +286,15 @@ def backup(ctx: click.Context, dry_run: bool, source: Path) -> None:
         ("Motion Photo clips omitted", "motion_files", "motion_bytes"),
         ("Motion Photo sidecars omitted", "motion_sidecars", "motion_sidecar_bytes"),
     ]
+    scanned = stats["bytes_total_scanned"]
     for index, (label, files_key, bytes_key) in enumerate(rows):
-        table.add_row(label, format_int(stats[files_key]), format_bytes(stats[bytes_key]),
+        table.add_row(label, format_int(stats[files_key]), format_bytes(stats[bytes_key], reference=scanned),
                       style="bold" if index == 0 else None, end_section=index == 0)
     console.print(table)
-    scanned = stats["bytes_total_scanned"]
     avoided = scanned - stats["bytes_new"]
     percent = avoided / scanned * 100 if scanned else 0
     packs_label = "Estimated packs" if dry_run else "Packs used"
-    console.print(f"Payload avoided: {format_bytes(avoided)} ({percent:.1f}%)")
+    console.print(f"Payload avoided: {format_bytes(avoided, reference=scanned)} ({percent:.1f}%)")
     console.print(f"{packs_label}: {format_int(stats['packs_created'])}")
     console.print("Sizes are logical file bytes before packing and encryption.", style="dim")
     completed_at = datetime.now().astimezone()

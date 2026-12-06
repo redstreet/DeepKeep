@@ -548,6 +548,21 @@ def test_backup_dry_run_handles_empty_source(fake_crypto, repo: tuple[Path, Path
     assert list(storage.rglob("*")) == []
 
 
+def test_backup_summary_uses_source_unit(repo, monkeypatch):
+    source, _, config = repo
+    gib = 1024 ** 3
+    stats = backup_ops.empty_backup_stats()
+    stats.update(files_scanned=2, files_new=1, files_deduped=1,
+                 bytes_total_scanned=2 * gib, bytes_new=gib + gib // 4,
+                 bytes_deduped=3 * gib // 4, packs_created=1)
+    monkeypatch.setattr(commands, "backup_source", lambda *args, **kwargs: stats)
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
+    assert result.exit_code == 0, result.output
+    assert "MiB" not in result.output
+    assert "0.00 GiB" in result.output
+    assert "Payload avoided: 0.75 GiB (37.5%)" in result.output
+
+
 def test_backup_summary_reconciles_in_dry_run_and_backup(fake_crypto, repo, monkeypatch):
     source, _, config = repo
     files = {
