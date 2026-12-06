@@ -13,13 +13,22 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-import deepkeep
+import io
+import subprocess
+
+from deepkeep import backup as backup_ops
+from deepkeep import cli as commands
+from deepkeep import config as config_module
+from deepkeep import restore as restore_ops
+from deepkeep import catalog as catalog_db
+from deepkeep import storage as storage_ops
+from deepkeep import common, crypto, packs, process, progress, snapshots
 
 
 @pytest.fixture()
 def fake_crypto(monkeypatch):
-    monkeypatch.setattr(deepkeep, "encrypt_file", lambda src, dest, config: shutil.copy2(src, dest))
-    monkeypatch.setattr(deepkeep, "decrypt_file", lambda src, dest, config: shutil.copy2(src, dest))
+    monkeypatch.setattr(crypto, "encrypt_file", lambda src, dest, config: shutil.copy2(src, dest))
+    monkeypatch.setattr(crypto, "decrypt_file", lambda src, dest, config: shutil.copy2(src, dest))
 
 
 @pytest.fixture()
@@ -46,12 +55,12 @@ def repo(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def db_rows(config: Path, sql: str):
-    loaded = deepkeep.load_config(config)
-    db = deepkeep.connect_db(loaded, persist=False)
+    loaded = config_module.load_config(config)
+    db = catalog_db.connect_db(loaded, persist=False)
     try:
         return db.execute(sql).fetchall()
     finally:
-        deepkeep.close_db(db)
+        catalog_db.close_db(db)
 
 
 def cli_args(config: Path, *args: str) -> list[str]:
@@ -72,8 +81,8 @@ def test_load_config_requires_age_pass_entry(tmp_path: Path) -> None:
             ]
         )
     )
-    with pytest.raises(deepkeep.DeepKeepError, match="age_pass_entry"):
-        deepkeep.load_config(config)
+    with pytest.raises(common.DeepKeepError, match="age_pass_entry"):
+        config_module.load_config(config)
 
 
 def test_load_config_requires_single_backend_mapping(tmp_path: Path) -> None:
@@ -89,8 +98,8 @@ def test_load_config_requires_single_backend_mapping(tmp_path: Path) -> None:
             ]
         )
     )
-    with pytest.raises(deepkeep.DeepKeepError, match="config.backend"):
-        deepkeep.load_config(config)
+    with pytest.raises(common.DeepKeepError, match="config.backend"):
+        config_module.load_config(config)
 
 
 def test_load_config_expands_user_and_env_paths(tmp_path: Path, monkeypatch) -> None:
@@ -114,7 +123,7 @@ def test_load_config_expands_user_and_env_paths(tmp_path: Path, monkeypatch) -> 
         )
     )
 
-    loaded = deepkeep.load_config(config)
+    loaded = config_module.load_config(config)
 
     assert loaded["catalog_path"] == str(home_dir / "catalog.sqlite")
     assert loaded["work_root"] == str(local_root / "work")
@@ -136,7 +145,7 @@ def test_load_config_sets_default_glacier_restore_settings_for_s3(tmp_path: Path
         )
     )
 
-    loaded = deepkeep.load_config(config)
+    loaded = config_module.load_config(config)
 
     assert loaded["backend"]["glacier_restore_tier"] == "Bulk"
     assert loaded["backend"]["glacier_restore_days"] == 5
@@ -159,8 +168,8 @@ def test_load_config_validates_glacier_restore_settings(tmp_path: Path) -> None:
         )
     )
 
-    with pytest.raises(deepkeep.DeepKeepError, match="glacier_restore_tier"):
-        deepkeep.load_config(config)
+    with pytest.raises(common.DeepKeepError, match="glacier_restore_tier"):
+        config_module.load_config(config)
 
     config.write_text(
         "\n".join(
@@ -177,8 +186,8 @@ def test_load_config_validates_glacier_restore_settings(tmp_path: Path) -> None:
         )
     )
 
-    with pytest.raises(deepkeep.DeepKeepError, match="glacier_restore_days"):
-        deepkeep.load_config(config)
+    with pytest.raises(common.DeepKeepError, match="glacier_restore_days"):
+        config_module.load_config(config)
 
 
 def test_default_catalog_path_does_not_require_gz_suffix(tmp_path: Path) -> None:
@@ -196,7 +205,7 @@ def test_default_catalog_path_does_not_require_gz_suffix(tmp_path: Path) -> None
         )
     )
 
-    loaded = deepkeep.load_config(config)
+    loaded = config_module.load_config(config)
 
     assert loaded["catalog_path"] == str(tmp_path / "deepkeep.sqlite")
 
@@ -206,7 +215,7 @@ def test_resolve_catalog_path_finds_gz_sibling_when_configured_path_is_absent(tm
     gz = tmp_path / "catalog.sqlite.gz"
     gz.write_bytes(b"placeholder")
 
-    assert deepkeep.resolve_catalog_path(configured) == gz
+    assert catalog_db.resolve_catalog_path(configured) == gz
 
 
 def test_resolve_catalog_path_prefers_exact_configured_path(tmp_path: Path) -> None:
@@ -215,21 +224,21 @@ def test_resolve_catalog_path_prefers_exact_configured_path(tmp_path: Path) -> N
     configured.write_bytes(b"plain")
     gz.write_bytes(b"compressed")
 
-    assert deepkeep.resolve_catalog_path(configured) == configured
+    assert catalog_db.resolve_catalog_path(configured) == configured
 
 
 def test_should_write_catalog_snapshot_weekly_policy() -> None:
     now = "2026-04-07T12:00:00Z"
-    assert deepkeep.should_write_catalog_snapshot(now, []) is True
-    assert deepkeep.should_write_catalog_snapshot(
+    assert snapshots.should_write_catalog_snapshot(now, []) is True
+    assert snapshots.should_write_catalog_snapshot(
         now,
         ["catalog/snapshots/catalog-20260401T120000Z.sqlite.gz.age"],
     ) is False
-    assert deepkeep.should_write_catalog_snapshot(
+    assert snapshots.should_write_catalog_snapshot(
         now,
         ["catalog/snapshots/catalog-20260331T115959Z.sqlite.gz.age"],
     ) is True
-    assert deepkeep.should_write_catalog_snapshot(
+    assert snapshots.should_write_catalog_snapshot(
         now,
         ["catalog/snapshots/not-a-timestamp.sqlite.gz.age"],
     ) is True
@@ -246,38 +255,38 @@ def test_snapshot_catalog_writes_latest_every_run_but_weekly_snapshots(tmp_path:
         "backend": {"type": "local", "root": str(storage)},
         "age_pass_entry": "backups/deepkeep",
     }
-    backend = deepkeep.LocalBackend("local", storage)
-    monkeypatch.setattr(deepkeep, "encrypt_file", lambda src, dest, cfg: shutil.copy2(src, dest))
-    monkeypatch.setattr(deepkeep, "utc_now", lambda: "2026-04-07T12:00:00Z")
+    backend = storage_ops.LocalBackend("local", storage)
+    monkeypatch.setattr(crypto, "encrypt_file", lambda src, dest, cfg: shutil.copy2(src, dest))
+    monkeypatch.setattr(snapshots, "utc_now", lambda: "2026-04-07T12:00:00Z")
 
-    deepkeep.snapshot_catalog(config, backend)
+    snapshots.snapshot_catalog(config, backend)
     latest = storage / "catalog" / "latest.sqlite.gz.age"
-    snapshots = sorted((storage / "catalog" / "snapshots").glob("*.age"))
+    snapshot_files = sorted((storage / "catalog" / "snapshots").glob("*.age"))
     assert latest.exists()
-    assert len(snapshots) == 1
+    assert len(snapshot_files) == 1
 
-    deepkeep.snapshot_catalog(config, backend)
-    snapshots = sorted((storage / "catalog" / "snapshots").glob("*.age"))
+    snapshots.snapshot_catalog(config, backend)
+    snapshot_files = sorted((storage / "catalog" / "snapshots").glob("*.age"))
     assert latest.exists()
-    assert len(snapshots) == 1
+    assert len(snapshot_files) == 1
 
 
 def test_upload_catalog_command_runs_quick_check_and_uploads(fake_crypto, repo: tuple[Path, Path, Path], monkeypatch) -> None:
     source, storage, config = repo
     (source / "one.txt").write_text("one")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     seen = {"quick_check": 0}
-    original = deepkeep.quick_validate_catalog
+    original = catalog_db.quick_validate_catalog
 
     def wrapped_quick_check(db) -> None:
         seen["quick_check"] += 1
         original(db)
 
-    monkeypatch.setattr(deepkeep, "quick_validate_catalog", wrapped_quick_check)
-    result = runner.invoke(deepkeep.cli, cli_args(config, "upload-catalog"))
+    monkeypatch.setattr(commands, "quick_validate_catalog", wrapped_quick_check)
+    result = runner.invoke(commands.cli, cli_args(config, "upload-catalog"))
     assert result.exit_code == 0, result.output
     assert seen["quick_check"] == 1
     assert "Started:" in result.output
@@ -289,7 +298,7 @@ def test_upload_catalog_command_runs_quick_check_and_uploads(fake_crypto, repo: 
 def test_backup_writes_local_catalog_as_gzip(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, _storage, config = repo
     (source / "one.txt").write_text("one")
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     catalog = config.parent / "catalog.sqlite"
@@ -300,66 +309,66 @@ def test_backup_writes_local_catalog_as_gzip(fake_crypto, repo: tuple[Path, Path
 
 def test_mutating_catalog_open_gunzips_in_place_and_close_gzips(repo: tuple[Path, Path, Path]) -> None:
     _, _, config_path = repo
-    config = deepkeep.load_config(config_path)
+    config = config_module.load_config(config_path)
     catalog = Path(str(config["catalog_path"]))
-    db = deepkeep.connect_db(config)
-    deepkeep.close_db(db)
-    assert deepkeep.is_gzip_file(catalog)
+    db = catalog_db.connect_db(config)
+    catalog_db.close_db(db)
+    assert catalog_db.is_gzip_file(catalog)
 
-    db = deepkeep.connect_db(config)
+    db = catalog_db.connect_db(config)
     assert catalog.exists()
-    assert not deepkeep.is_gzip_file(catalog)
+    assert not catalog_db.is_gzip_file(catalog)
     db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", ("test", "value"))
-    deepkeep.close_db(db)
+    catalog_db.close_db(db)
 
-    assert deepkeep.is_gzip_file(catalog)
+    assert catalog_db.is_gzip_file(catalog)
     assert db_rows(config_path, "SELECT value FROM settings WHERE key = 'test'")[0][0] == "value"
 
 
 def test_plain_catalog_left_by_interruption_is_supported(repo: tuple[Path, Path, Path]) -> None:
     _, _, config_path = repo
-    config = deepkeep.load_config(config_path)
-    db = deepkeep.connect_db(config)
+    config = config_module.load_config(config_path)
+    db = catalog_db.connect_db(config)
     db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", ("interrupted", "yes"))
     db.commit()
-    deepkeep.CATALOG_DB_STATE.pop(id(db), None)
+    catalog_db.CATALOG_DB_STATE.pop(id(db), None)
     db.close()
 
     catalog = Path(str(config["catalog_path"]))
-    assert not deepkeep.is_gzip_file(catalog)
+    assert not catalog_db.is_gzip_file(catalog)
     assert db_rows(config_path, "SELECT value FROM settings WHERE key = 'interrupted'")[0][0] == "yes"
 
-    db = deepkeep.connect_db(config)
-    deepkeep.close_db(db)
-    assert deepkeep.is_gzip_file(catalog)
+    db = catalog_db.connect_db(config)
+    catalog_db.close_db(db)
+    assert catalog_db.is_gzip_file(catalog)
 
 
 def test_readonly_catalog_open_does_not_gunzip_in_place(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, _, config_path = repo
     (source / "one.txt").write_text("one")
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config_path, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config_path, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    config = deepkeep.load_config(config_path)
+    config = config_module.load_config(config_path)
     catalog = Path(str(config["catalog_path"]))
-    assert deepkeep.is_gzip_file(catalog)
+    assert catalog_db.is_gzip_file(catalog)
     assert db_rows(config_path, "SELECT COUNT(*) FROM backup_runs")[0][0] == 1
-    assert deepkeep.is_gzip_file(catalog)
+    assert catalog_db.is_gzip_file(catalog)
 
 
 def test_catalog_command_reads_gz_sibling_when_config_omits_gz(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, _, config_path = repo
     (source / "one.txt").write_text("one")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config_path, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config_path, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    config = deepkeep.load_config(config_path)
+    config = config_module.load_config(config_path)
     configured = Path(str(config["catalog_path"]))
-    sibling = deepkeep.gzip_sibling(configured)
+    sibling = catalog_db.gzip_sibling(configured)
     configured.rename(sibling)
 
-    result = runner.invoke(deepkeep.cli, cli_args(config_path, "catalog", "files"))
+    result = runner.invoke(commands.cli, cli_args(config_path, "catalog", "files"))
     assert result.exit_code == 0, result.output
     assert "one.txt" in result.output
     assert "none" not in result.output
@@ -370,7 +379,7 @@ def test_catalog_command_reads_gz_sibling_when_config_omits_gz(fake_crypto, repo
 def test_remote_catalog_snapshot_includes_completed_status(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, storage, config_path = repo
     (source / "one.txt").write_text("one")
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config_path, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config_path, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     latest = storage / "catalog" / "latest.sqlite.gz.age"
@@ -385,61 +394,61 @@ def test_remote_catalog_snapshot_includes_completed_status(fake_crypto, repo: tu
 
 
 def test_s3_list_objects_returns_empty_for_missing_prefix(monkeypatch) -> None:
-    monkeypatch.setattr(deepkeep, "require_tool", lambda name: None)
-    backend = deepkeep.S3Backend(
+    monkeypatch.setattr(storage_ops, "require_tool", lambda name: None)
+    backend = storage_ops.S3Backend(
         "glacier",
         {"type": "s3", "bucket": "deepkeeptest", "prefix": "dkt", "storage_class": "DEEP_ARCHIVE"},
     )
 
     def fake_run(args, **kwargs):
-        return deepkeep.subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="NoSuchKey")
+        return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="NoSuchKey")
 
-    monkeypatch.setattr(deepkeep, "run", fake_run)
+    monkeypatch.setattr(storage_ops, "run", fake_run)
     assert backend.list_objects("catalog/snapshots") == []
 
 
 def test_s3_restore_status_is_ready_for_standard_storage(monkeypatch) -> None:
-    monkeypatch.setattr(deepkeep, "require_tool", lambda name: None)
-    backend = deepkeep.S3Backend(
+    monkeypatch.setattr(storage_ops, "require_tool", lambda name: None)
+    backend = storage_ops.S3Backend(
         "glacier",
         {"type": "s3", "bucket": "deepkeeptest", "prefix": "dkt", "storage_class": "DEEP_ARCHIVE"},
     )
 
     def fake_run(args, **kwargs):
-        return deepkeep.subprocess.CompletedProcess(
+        return subprocess.CompletedProcess(
             args=args,
             returncode=0,
             stdout='{"StorageClass":"STANDARD"}',
             stderr="",
         )
 
-    monkeypatch.setattr(deepkeep, "run", fake_run)
+    monkeypatch.setattr(storage_ops, "run", fake_run)
     assert backend.restore_status("packs/x.tar.age") == "ready"
     assert backend.request_restore("packs/x.tar.age") == "ready"
 
 
 def test_s3_restore_status_uses_restore_header_for_archive_storage(monkeypatch) -> None:
-    monkeypatch.setattr(deepkeep, "require_tool", lambda name: None)
-    backend = deepkeep.S3Backend(
+    monkeypatch.setattr(storage_ops, "require_tool", lambda name: None)
+    backend = storage_ops.S3Backend(
         "glacier",
         {"type": "s3", "bucket": "deepkeeptest", "prefix": "dkt", "storage_class": "DEEP_ARCHIVE"},
     )
 
     def fake_run(args, **kwargs):
-        return deepkeep.subprocess.CompletedProcess(
+        return subprocess.CompletedProcess(
             args=args,
             returncode=0,
             stdout='{"StorageClass":"DEEP_ARCHIVE","Restore":"ongoing-request=\\"true\\""}',
             stderr="",
         )
 
-    monkeypatch.setattr(deepkeep, "run", fake_run)
+    monkeypatch.setattr(storage_ops, "run", fake_run)
     assert backend.restore_status("packs/x.tar.age") == "pending"
 
 
 def test_s3_request_restore_uses_configured_tier_and_days(monkeypatch) -> None:
-    monkeypatch.setattr(deepkeep, "require_tool", lambda name: None)
-    backend = deepkeep.S3Backend(
+    monkeypatch.setattr(storage_ops, "require_tool", lambda name: None)
+    backend = storage_ops.S3Backend(
         "glacier",
         {
             "type": "s3",
@@ -456,10 +465,10 @@ def test_s3_request_restore_uses_configured_tier_and_days(monkeypatch) -> None:
     def fake_run(args, **kwargs):
         seen.append(args)
         if "head-object" in args:
-            return deepkeep.subprocess.CompletedProcess(args=args, returncode=0, stdout='{"StorageClass":"DEEP_ARCHIVE"}', stderr="")
-        return deepkeep.subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"StorageClass":"DEEP_ARCHIVE"}', stderr="")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(deepkeep, "run", fake_run)
+    monkeypatch.setattr(storage_ops, "run", fake_run)
 
     assert backend.request_restore("packs/x.tar.age") == "pending"
     restore_args = next(args for args in seen if "restore-object" in args)
@@ -468,8 +477,8 @@ def test_s3_request_restore_uses_configured_tier_and_days(monkeypatch) -> None:
 
 
 def test_s3_request_restore_reports_failed_aws_request(monkeypatch) -> None:
-    monkeypatch.setattr(deepkeep, "require_tool", lambda name: None)
-    backend = deepkeep.S3Backend(
+    monkeypatch.setattr(storage_ops, "require_tool", lambda name: None)
+    backend = storage_ops.S3Backend(
         "glacier",
         {
             "type": "s3",
@@ -483,17 +492,17 @@ def test_s3_request_restore_reports_failed_aws_request(monkeypatch) -> None:
 
     def fake_subprocess_run(args, **kwargs):
         if "head-object" in args:
-            return deepkeep.subprocess.CompletedProcess(args=args, returncode=0, stdout='{"StorageClass":"DEEP_ARCHIVE"}', stderr="")
-        raise deepkeep.subprocess.CalledProcessError(
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"StorageClass":"DEEP_ARCHIVE"}', stderr="")
+        raise subprocess.CalledProcessError(
             returncode=1,
             cmd=args,
             output="restore request output",
             stderr="InvalidObjectState",
         )
 
-    monkeypatch.setattr(deepkeep.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
 
-    with pytest.raises(deepkeep.DeepKeepError) as exc:
+    with pytest.raises(common.DeepKeepError) as exc:
         backend.request_restore("packs/x.tar.age")
     message = str(exc.value)
     assert "command failed with exit code 1" in message
@@ -506,7 +515,7 @@ def test_backup_dry_run_is_non_mutating_and_human_readable(fake_crypto, repo: tu
     (source / "alpha.txt").write_text("alpha")
     (source / "beta.txt").write_text("beta")
 
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", "--dry-run", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
     assert result.exit_code == 0, result.output
     assert "Mode" in result.output
     assert "dry run" in result.output
@@ -528,7 +537,7 @@ def test_backup_dry_run_is_non_mutating_and_human_readable(fake_crypto, repo: tu
 def test_backup_dry_run_handles_empty_source(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, storage, config = repo
 
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", "--dry-run", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
 
     assert result.exit_code == 0, result.output
     assert "Dry run: scanning source size..." in result.output
@@ -544,9 +553,9 @@ def test_backup_dry_run_matches_real_backup_stats(fake_crypto, repo: tuple[Path,
     (source / "b.txt").write_text("two")
     runner = CliRunner()
 
-    dry = runner.invoke(deepkeep.cli, cli_args(config, "backup", "--dry-run", str(source)))
+    dry = runner.invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
     assert dry.exit_code == 0, dry.output
-    real = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    real = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert real.exit_code == 0, real.output
 
     assert "Files to back up" in dry.output
@@ -561,13 +570,13 @@ def test_dry_run_does_not_bind_backend_identity(fake_crypto, repo: tuple[Path, P
     (source / "a.txt").write_text("one")
     runner = CliRunner()
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", "--dry-run", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", "--dry-run", str(source)))
     assert result.exit_code == 0, result.output
 
-    loaded = deepkeep.load_config(config)
-    db = deepkeep.connect_db(loaded)
+    loaded = config_module.load_config(config)
+    db = catalog_db.connect_db(loaded)
     row = db.execute("SELECT value FROM settings WHERE key = 'catalog_backend_identity'").fetchone()
-    deepkeep.close_db(db)
+    catalog_db.close_db(db)
     assert row is None
 
 
@@ -576,7 +585,7 @@ def test_backup_rejects_changed_backend_config(fake_crypto, repo: tuple[Path, Pa
     (source / "one.txt").write_text("one")
     runner = CliRunner()
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     other_storage = config.parent / "other-storage"
@@ -596,7 +605,7 @@ def test_backup_rejects_changed_backend_config(fake_crypto, repo: tuple[Path, Pa
     )
 
     (source / "two.txt").write_text("two")
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code != 0
     assert "catalog is bound to a different backend" in result.output
     assert str(storage) in result.output
@@ -605,16 +614,16 @@ def test_backup_rejects_changed_backend_config(fake_crypto, repo: tuple[Path, Pa
 
 def test_run_formats_called_process_error(monkeypatch) -> None:
     def boom(*args, **kwargs):
-        raise deepkeep.subprocess.CalledProcessError(
+        raise subprocess.CalledProcessError(
             returncode=1,
             cmd=["aws", "s3", "ls", "s3://bucket/prefix"],
             output="objects",
             stderr="AccessDenied",
         )
 
-    monkeypatch.setattr(deepkeep.subprocess, "run", boom)
-    with pytest.raises(deepkeep.DeepKeepError) as exc:
-        deepkeep.run(["aws", "s3", "ls", "s3://bucket/prefix"])
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(common.DeepKeepError) as exc:
+        process.run(["aws", "s3", "ls", "s3://bucket/prefix"])
     message = str(exc.value)
     assert "command failed with exit code 1" in message
     assert "command: aws s3 ls s3://bucket/prefix" in message
@@ -632,7 +641,7 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
     runner = CliRunner()
 
     def invoke(*args):
-        result = runner.invoke(deepkeep.cli, cli_args(config, *args))
+        result = runner.invoke(commands.cli, cli_args(config, *args))
         assert result.exit_code == 0, result.output
         return result.output
 
@@ -641,19 +650,19 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
     video = source / "photo.MP"
     video.write_bytes(clip)
     os.utime(video, (1_700_000_000, 1_700_000_000))
-    loaded = deepkeep.load_config(config)
+    loaded = config_module.load_config(config)
     catalog = Path(loaded["catalog_path"])
     before = catalog.read_bytes() if catalog.exists() else None
     objects = set(storage.rglob("*"))
     work = set(Path(loaded["work_root"]).rglob("*"))
     assert "Motion Photo payload saved" in invoke("backup", "--dry-run", str(source))
-    preview = deepkeep.backup_source(loaded, source, dry_run=True)
+    preview = backup_ops.backup_source(loaded, source, dry_run=True)
     assert preview["motion_files"] == 1
     assert preview["motion_bytes"] == preview["motion_bytes_saved"] == len(clip)
     assert (catalog.read_bytes() if catalog.exists() else None) == before
     assert set(storage.rglob("*")) == objects
     assert set(Path(loaded["work_root"]).rglob("*")) == work
-    assert deepkeep.backup_source(loaded, source) == preview
+    assert backup_ops.backup_source(loaded, source) == preview
     expected_packs = 2 if jpeg_already_archived else 1
     assert len(list(storage.rglob("pack-*.age"))) == expected_packs
     members = []
@@ -663,7 +672,7 @@ def test_motion_photo_dedupe(fake_crypto, repo, tmp_path, jpeg_already_archived)
     assert members.count("files/photo.MP.jpg") == 1
     assert "files/photo.MP" not in members
     assert db_rows(config, "SELECT byte_offset FROM files WHERE byte_offset IS NOT NULL")[0][0] == len(image) - len(clip)
-    repeat = deepkeep.backup_source(loaded, source, dry_run=True)
+    repeat = backup_ops.backup_source(loaded, source, dry_run=True)
     assert repeat["motion_files"] == 1
     assert repeat["motion_bytes_saved"] == 0
 
@@ -687,7 +696,7 @@ def test_motion_photo_nonmatches_are_stored(fake_crypto, repo, clip):
     source, storage, config = repo
     (source / "photo.MP").write_bytes(clip)
     (source / "photo.MP.jpg").write_bytes(b"jpeg and different video")
-    stats = deepkeep.backup_source(deepkeep.load_config(config), source)
+    stats = backup_ops.backup_source(config_module.load_config(config), source)
     assert stats["motion_files"] == stats["motion_bytes_saved"] == 0
     with tarfile.open(next(storage.rglob("pack-*.age"))) as tf:
         assert tf.extractfile("files/photo.MP").read() == clip
@@ -698,41 +707,41 @@ def test_motion_photo_rejects_invalid_range(tmp_path):
     with tarfile.open(tar, "w") as tf:
         info = tarfile.TarInfo("files/photo.MP.jpg")
         info.size = 4
-        tf.addfile(info, deepkeep.io.BytesIO(b"jpeg"))
+        tf.addfile(info, io.BytesIO(b"jpeg"))
     with tarfile.open(tar) as tf:
-        with pytest.raises(deepkeep.DeepKeepError, match="invalid byte range"):
-            deepkeep.pack_member_digest(tf, {"member_path": info.name, "byte_offset": 3, "size": 2})
+        with pytest.raises(common.DeepKeepError, match="invalid byte range"):
+            packs.pack_member_digest(tf, {"member_path": info.name, "byte_offset": 3, "size": 2})
 
 
 def test_motion_photo_range_survives_interrupted_upload(fake_crypto, repo, tmp_path, monkeypatch):
     source, storage, config = repo
     (source / "photo.MP").write_bytes(b"video")
     (source / "photo.MP.jpg").write_bytes(b"jpeg video")
-    loaded = deepkeep.load_config(config)
+    loaded = config_module.load_config(config)
 
     def fail_upload(*args):
-        raise deepkeep.DeepKeepError("interrupted upload")
+        raise common.DeepKeepError("interrupted upload")
 
     with monkeypatch.context() as patch:
-        patch.setattr(deepkeep.LocalBackend, "put_object", fail_upload)
-        with pytest.raises(deepkeep.DeepKeepError, match="interrupted upload"):
-            deepkeep.backup_source(loaded, source)
+        patch.setattr(storage_ops.LocalBackend, "put_object", fail_upload)
+        with pytest.raises(common.DeepKeepError, match="interrupted upload"):
+            backup_ops.backup_source(loaded, source)
     assert db_rows(config, "SELECT * FROM files") == []
-    stats = deepkeep.backup_source(loaded, source)
+    stats = backup_ops.backup_source(loaded, source)
     assert stats["files_new"] == 0
     assert len(list(storage.rglob("pack-*.age"))) == 1
     dest = tmp_path / "resumed"
-    assert deepkeep.restore_prefixes(loaded, (), dest, restore_all=True) == (2, 0)
+    assert restore_ops.restore_prefixes(loaded, (), dest, restore_all=True) == (2, 0)
     assert (dest / "photo.MP").read_bytes() == b"video"
 
 
 def test_motion_photo_already_archived_video_has_no_savings(fake_crypto, repo):
     source, _, config = repo
     (source / "photo.MP").write_bytes(b"video")
-    loaded = deepkeep.load_config(config)
-    deepkeep.backup_source(loaded, source)
+    loaded = config_module.load_config(config)
+    backup_ops.backup_source(loaded, source)
     (source / "photo.MP.jpg").write_bytes(b"jpeg video")
-    stats = deepkeep.backup_source(loaded, source)
+    stats = backup_ops.backup_source(loaded, source)
     assert stats["motion_files"] == 1
     assert stats["motion_bytes"] == 5
     assert stats["motion_bytes_saved"] == 0
@@ -745,30 +754,30 @@ def test_motion_photo_changed_after_scan_is_not_uploaded(fake_crypto, repo, monk
     (source / "photo.MP").write_bytes(b"video")
     jpeg = source / "photo.MP.jpg"
     jpeg.write_bytes(b"jpeg video")
-    write_tar = deepkeep.write_tar
+    write_tar = packs.write_tar
 
     def write_changed_tar(*args, **kwargs):
         jpeg.write_bytes(b"edit video")
         return write_tar(*args, **kwargs)
 
-    monkeypatch.setattr(deepkeep, "write_tar", write_changed_tar)
-    with pytest.raises(deepkeep.DeepKeepError, match="motion photo changed while packing"):
-        deepkeep.backup_source(deepkeep.load_config(config), source)
+    monkeypatch.setattr(backup_ops, "write_tar", write_changed_tar)
+    with pytest.raises(common.DeepKeepError, match="motion photo changed while packing"):
+        backup_ops.backup_source(config_module.load_config(config), source)
     assert list(storage.rglob("pack-*.age")) == []
     assert db_rows(config, "SELECT * FROM files") == []
 
 
 def test_motion_photo_catalog_migrates_existing_files(repo):
     _, _, config = repo
-    loaded = deepkeep.load_config(config)
+    loaded = config_module.load_config(config)
     db = sqlite3.connect(loaded["catalog_path"])
     db.execute("CREATE TABLE files(sha256 TEXT PRIMARY KEY, size INTEGER, pack_id TEXT, tar_path TEXT)")
     db.execute("INSERT INTO files VALUES ('old', 1, 'pack', 'files/old')")
     db.commit()
     db.close()
     assert [tuple(row) for row in db_rows(config, "SELECT sha256, byte_offset FROM files")] == [("old", None)]
-    db = deepkeep.connect_db(loaded)
-    deepkeep.close_db(db)
+    db = catalog_db.connect_db(loaded)
+    catalog_db.close_db(db)
     assert [tuple(row) for row in db_rows(config, "SELECT sha256, byte_offset FROM files")] == [("old", None)]
 
 
@@ -779,7 +788,7 @@ def test_backup_restore_verify_and_rebuild(fake_crypto, repo: tuple[Path, Path, 
     (source / "a" / "two.txt").write_text("two")
     (source / "dup.txt").write_text("one")
 
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     assert "pack 1/1" in result.output
     assert " b " in result.output
@@ -802,7 +811,7 @@ def test_backup_restore_verify_and_rebuild(fake_crypto, repo: tuple[Path, Path, 
 
     dest = tmp_path / "restore"
     result = CliRunner().invoke(
-        deepkeep.cli,
+        commands.cli,
         cli_args(config, "restore", "--dest", str(dest), "a/"),
     )
     assert result.exit_code == 0, result.output
@@ -815,12 +824,12 @@ def test_backup_restore_verify_and_rebuild(fake_crypto, repo: tuple[Path, Path, 
     assert not (dest / "dup.txt").exists()
 
     pack_id = db_rows(config, "SELECT pack_id FROM packs")[0][0]
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "verify-pack", pack_id))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "verify-pack", pack_id))
     assert result.exit_code == 0, result.output
 
     catalog = config.parent / "catalog.sqlite"
     catalog.unlink()
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "rebuild-catalog"))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "rebuild-catalog"))
     assert result.exit_code == 0, result.output
     assert len(db_rows(config, "SELECT * FROM files")) == 2
     assert len(db_rows(config, "SELECT * FROM file_paths")) == 2
@@ -832,9 +841,9 @@ def test_dedupe_second_backup_creates_no_new_pack(fake_crypto, repo: tuple[Path,
     source, storage, config = repo
     (source / "x.txt").write_text("same")
     runner = CliRunner()
-    assert runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source))).exit_code == 0
+    assert runner.invoke(commands.cli, cli_args(config, "backup", str(source))).exit_code == 0
     first_count = len(list(storage.rglob("pack-*.age")))
-    assert runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source))).exit_code == 0
+    assert runner.invoke(commands.cli, cli_args(config, "backup", str(source))).exit_code == 0
     assert len(list(storage.rglob("pack-*.age"))) == first_count
     assert len(db_rows(config, "SELECT * FROM run_files")) == 1
     assert len(db_rows(config, "SELECT * FROM path_versions")) == 1
@@ -843,7 +852,7 @@ def test_dedupe_second_backup_creates_no_new_pack(fake_crypto, repo: tuple[Path,
 def test_oversize_file_becomes_single_pack(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, storage, config = repo
     (source / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     packs = list(storage.rglob("pack-*.age"))
     assert len(packs) == 1
@@ -853,14 +862,14 @@ def test_restore_skips_existing_without_force(fake_crypto, repo: tuple[Path, Pat
     source, _, config = repo
     (source / "keep.txt").write_text("fresh")
     runner = CliRunner()
-    assert runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source))).exit_code == 0
+    assert runner.invoke(commands.cli, cli_args(config, "backup", str(source))).exit_code == 0
     dest = tmp_path / "restore"
     dest.mkdir()
     (dest / "keep.txt").write_text("old")
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "keep"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "keep"))
     assert result.exit_code == 0, result.output
     assert (dest / "keep.txt").read_text() == "old"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "--force", "keep"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "--force", "keep"))
     assert result.exit_code == 0, result.output
     assert (dest / "keep.txt").read_text() == "fresh"
 
@@ -873,11 +882,11 @@ def test_restore_reapplies_original_mtime(fake_crypto, repo: tuple[Path, Path, P
     os.utime(original, (ts, ts))
 
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "stamp"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "stamp"))
     assert result.exit_code == 0, result.output
     restored = dest / "stamp.txt"
     assert restored.exists()
@@ -889,11 +898,11 @@ def test_restore_deduped_alias_path(fake_crypto, repo: tuple[Path, Path, Path], 
     (source / "first.txt").write_text("same-bytes")
     (source / "alias.txt").write_text("same-bytes")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "alias"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "alias"))
     assert result.exit_code == 0, result.output
     assert (dest / "alias.txt").read_text() == "same-bytes"
 
@@ -904,11 +913,11 @@ def test_restore_duplicates_as_hardlinks_on_linux(fake_crypto, repo: tuple[Path,
     (source / "first.txt").write_text("same-bytes")
     (source / "alias.txt").write_text("same-bytes")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "--all"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "--all"))
     assert result.exit_code == 0, result.output
     first = dest / "alias.txt"
     second = dest / "first.txt"
@@ -922,12 +931,12 @@ def test_restore_duplicates_as_full_copies_with_no_hardlinks(fake_crypto, repo: 
     (source / "first.txt").write_text("same-bytes")
     (source / "alias.txt").write_text("same-bytes")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
     result = runner.invoke(
-        deepkeep.cli,
+        commands.cli,
         cli_args(config, "restore", "--dest", str(dest), "--all", "--no-hardlinks"),
     )
     assert result.exit_code == 0, result.output
@@ -943,13 +952,13 @@ def test_restore_duplicates_as_pointer_files_on_windows(fake_crypto, repo: tuple
     (source / "first.txt").write_text("same-bytes")
     (source / "alias.txt").write_text("same-bytes")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    monkeypatch.setattr(deepkeep, "is_windows_platform", lambda: True)
-    monkeypatch.setattr(deepkeep, "is_linux_platform", lambda: False)
+    monkeypatch.setattr(restore_ops, "is_windows_platform", lambda: True)
+    monkeypatch.setattr(restore_ops, "is_linux_platform", lambda: False)
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "--all"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "--all"))
     assert result.exit_code == 0, result.output
     assert (dest / "alias.txt").read_text() == "same-bytes"
     pointer = (dest / "first.txt").read_text()
@@ -964,11 +973,11 @@ def test_restore_all_restores_everything(fake_crypto, repo: tuple[Path, Path, Pa
     (source / "a" / "one.txt").write_text("one")
     (source / "two.txt").write_text("two")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "--all"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "--all"))
     assert result.exit_code == 0, result.output
     assert (dest / "a" / "one.txt").read_text() == "one"
     assert (dest / "two.txt").read_text() == "two"
@@ -978,11 +987,11 @@ def test_restore_requires_prefix_or_all(fake_crypto, repo: tuple[Path, Path, Pat
     source, _, config = repo
     (source / "only.txt").write_text("one")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest)))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest)))
     assert result.exit_code != 0
     assert "provide at least one path prefix, or use --all" in result.output
 
@@ -991,12 +1000,12 @@ def test_restore_rejects_all_with_prefixes(fake_crypto, repo: tuple[Path, Path, 
     source, _, config = repo
     (source / "only.txt").write_text("one")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
     result = runner.invoke(
-        deepkeep.cli,
+        commands.cli,
         cli_args(config, "restore", "--dest", str(dest), "--all", "only"),
     )
     assert result.exit_code != 0
@@ -1007,27 +1016,27 @@ def test_verify_detects_corruption(fake_crypto, repo: tuple[Path, Path, Path]) -
     source, storage, config = repo
     (source / "bad.txt").write_text("good")
     runner = CliRunner()
-    assert runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source))).exit_code == 0
+    assert runner.invoke(commands.cli, cli_args(config, "backup", str(source))).exit_code == 0
     pack_path = next(storage.rglob("pack-*.age"))
     with tarfile.open(pack_path, "a") as tf:
         payload = b"evil"
         info = tarfile.TarInfo("files/bad.txt")
         info.size = len(payload)
-        tf.addfile(info, fileobj=deepkeep.io.BytesIO(payload))
+        tf.addfile(info, fileobj=io.BytesIO(payload))
     pack_id = db_rows(config, "SELECT pack_id FROM packs")[0][0]
-    result = runner.invoke(deepkeep.cli, cli_args(config, "verify-pack", pack_id))
+    result = runner.invoke(commands.cli, cli_args(config, "verify-pack", pack_id))
     assert result.exit_code == 1
 
 
 def test_resume_pending_upload(fake_crypto, repo: tuple[Path, Path, Path], monkeypatch) -> None:
     source, storage, config_path = repo
     (source / "resume.txt").write_text("resume")
-    config = deepkeep.load_config(config_path)
-    db = deepkeep.connect_db(config)
-    backend = deepkeep.get_backend(config)
+    config = config_module.load_config(config_path)
+    db = catalog_db.connect_db(config)
+    backend = storage_ops.get_backend(config)
     run_id = "run123"
-    state, pack_dir = deepkeep.new_pack_state(config, run_id)
-    entry = deepkeep.build_entry(source, source / "resume.txt")
+    state, pack_dir = backup_ops.new_pack_state(config, run_id)
+    entry = backup_ops.build_entry(source, source / "resume.txt")
     state.entries = [
         {
             "source": str(entry.source),
@@ -1049,9 +1058,9 @@ def test_resume_pending_upload(fake_crypto, repo: tuple[Path, Path, Path], monke
 
     monkeypatch.setattr(backend, "put_object", flaky_put)
     with pytest.raises(RuntimeError):
-        deepkeep.seal_pack(config, db, backend, state, "1/1")
+        backup_ops.seal_pack(config, db, backend, state, "1/1")
     assert (pack_dir / "state.json").exists()
-    stage = deepkeep.read_stage(pack_dir / "state.json")
+    stage = backup_ops.read_stage(pack_dir / "state.json")
     assert stage.status == "ENCRYPTED"
 
     def copy_ok(key: str, path: str) -> None:
@@ -1064,9 +1073,9 @@ def test_resume_pending_upload(fake_crypto, repo: tuple[Path, Path, Path], monke
     def capture_print(*args, **kwargs) -> None:
         seen.append(" ".join(str(arg) for arg in args))
 
-    monkeypatch.setattr(deepkeep.console, "print", capture_print)
+    monkeypatch.setattr(progress.console, "print", capture_print)
     monkeypatch.setattr(backend, "put_object", copy_ok)
-    committed = deepkeep.resume_pending(config, db, backend)
+    committed = backup_ops.resume_pending(config, db, backend)
     assert committed == 1
     assert any("upload" in line for line in seen)
     assert any("commit" in line for line in seen)
@@ -1075,7 +1084,7 @@ def test_resume_pending_upload(fake_crypto, repo: tuple[Path, Path, Path], monke
     run_rows = db.execute("SELECT path, pack_id FROM run_files").fetchall()
     assert len(run_rows) == 1
     assert run_rows[0][0] == "resume.txt"
-    deepkeep.close_db(db)
+    catalog_db.close_db(db)
 
 
 def test_backup_rerun_after_failed_upload_reports_resume_scan(fake_crypto, repo: tuple[Path, Path, Path], monkeypatch) -> None:
@@ -1092,11 +1101,11 @@ def test_backup_rerun_after_failed_upload_reports_resume_scan(fake_crypto, repo:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, dest)
 
-    monkeypatch.setattr(deepkeep.LocalBackend, "put_object", flaky_put)
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    monkeypatch.setattr(storage_ops.LocalBackend, "put_object", flaky_put)
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code != 0
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     assert "Found unfinished backup state" in result.output
     assert "upload" in result.output
@@ -1108,10 +1117,10 @@ def test_catalog_default_lists_summary_and_runs(fake_crypto, repo: tuple[Path, P
     (source / "a.txt").write_text("alpha")
     (source / "b.txt").write_text("beta")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog"))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog"))
     assert result.exit_code == 0, result.output
     assert "Catalog Summary" in result.output
     assert "Backend" in result.output
@@ -1125,10 +1134,10 @@ def test_catalog_plaintext_is_pipe_friendly(fake_crypto, repo: tuple[Path, Path,
     source, _, config = repo
     (source / "plain.txt").write_text("hello")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog", "--plaintext"))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog", "--plaintext"))
     assert result.exit_code == 0, result.output
     assert "Catalog Summary" not in result.output
     assert "Backup Runs" not in result.output
@@ -1143,15 +1152,15 @@ def test_catalog_run_shows_files_for_specific_backup(fake_crypto, repo: tuple[Pa
     source, _, config = repo
     (source / "one.txt").write_text("one")
     runner = CliRunner()
-    first = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    first = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert first.exit_code == 0, first.output
     first_run = db_rows(config, "SELECT run_id FROM backup_runs ORDER BY started_at DESC")[0][0]
 
     (source / "two.txt").write_text("two")
-    second = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    second = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert second.exit_code == 0, second.output
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog", "run", first_run))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog", "run", first_run))
     assert result.exit_code == 0, result.output
     assert "Run Detail" in result.output
     assert "Run Files" in result.output
@@ -1164,16 +1173,16 @@ def test_catalog_files_supports_run_filter_and_plaintext(fake_crypto, repo: tupl
     source, _, config = repo
     (source / "keep-a.txt").write_text("a")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     run_id = db_rows(config, "SELECT run_id FROM backup_runs ORDER BY started_at DESC")[0][0]
 
     (source / "keep-b.txt").write_text("b")
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     result = runner.invoke(
-        deepkeep.cli,
+        commands.cli,
         cli_args(config, "catalog", "files", "--run-id", run_id, "--plaintext"),
     )
     assert result.exit_code == 0, result.output
@@ -1185,14 +1194,14 @@ def test_catalog_packs_and_file_detail(fake_crypto, repo: tuple[Path, Path, Path
     source, _, config = repo
     (source / "detail.txt").write_text("detail")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog", "packs", "--plaintext"))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog", "packs", "--plaintext"))
     assert result.exit_code == 0, result.output
     assert "PACK\t" in result.output
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog", "file", "detail.txt", "--plaintext"))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog", "file", "detail.txt", "--plaintext"))
     assert result.exit_code == 0, result.output
     assert "FILE_DETAIL\tdetail.txt\t" in result.output
 
@@ -1202,22 +1211,22 @@ def test_restore_can_restore_older_version_as_of_run(fake_crypto, repo: tuple[Pa
     target = source / "versioned.txt"
     target.write_text("old")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     first_run = db_rows(config, "SELECT run_id FROM backup_runs ORDER BY started_at ASC")[0][0]
 
     target.write_text("new")
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     latest_dest = tmp_path / "latest"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(latest_dest), "versioned"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(latest_dest), "versioned"))
     assert result.exit_code == 0, result.output
     assert (latest_dest / "versioned.txt").read_text() == "new"
 
     old_dest = tmp_path / "old"
     result = runner.invoke(
-        deepkeep.cli,
+        commands.cli,
         cli_args(config, "restore", "--dest", str(old_dest), "--as-of-run", first_run, "versioned"),
     )
     assert result.exit_code == 0, result.output
@@ -1229,16 +1238,16 @@ def test_catalog_file_history_lists_versions(fake_crypto, repo: tuple[Path, Path
     target = source / "history.txt"
     target.write_text("v1")
     runner = CliRunner()
-    assert runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source))).exit_code == 0
+    assert runner.invoke(commands.cli, cli_args(config, "backup", str(source))).exit_code == 0
     target.write_text("v2")
-    assert runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source))).exit_code == 0
+    assert runner.invoke(commands.cli, cli_args(config, "backup", str(source))).exit_code == 0
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog", "file", "history.txt", "--plaintext"))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog", "file", "history.txt", "--plaintext"))
     assert result.exit_code == 0, result.output
     assert result.output.count("FILE_DETAIL\thistory.txt\t") == 1
     assert result.output.rstrip().endswith("\t2")
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "catalog", "file-history", "history.txt", "--plaintext"))
+    result = runner.invoke(commands.cli, cli_args(config, "catalog", "file-history", "history.txt", "--plaintext"))
     assert result.exit_code == 0, result.output
     assert result.output.count("FILE_VERSION\thistory.txt\t") == 2
 
@@ -1247,16 +1256,16 @@ def test_verify_catalog_command_reports_consistency_issues(fake_crypto, repo: tu
     source, _, config = repo
     (source / "verify.txt").write_text("hello")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    loaded = deepkeep.load_config(config)
-    db = deepkeep.connect_db(loaded)
+    loaded = config_module.load_config(config)
+    db = catalog_db.connect_db(loaded)
     db.execute("DELETE FROM packs")
     db.commit()
-    deepkeep.close_db(db)
+    catalog_db.close_db(db)
 
-    result = runner.invoke(deepkeep.cli, cli_args(config, "verify-catalog"))
+    result = runner.invoke(commands.cli, cli_args(config, "verify-catalog"))
     assert result.exit_code == 1
     assert "files reference missing packs rows" in result.output
 
@@ -1265,12 +1274,12 @@ def test_restore_as_of_run_requires_known_run(fake_crypto, repo: tuple[Path, Pat
     source, _, config = repo
     (source / "only.txt").write_text("one")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     dest = tmp_path / "restore"
     result = runner.invoke(
-        deepkeep.cli,
+        commands.cli,
         cli_args(config, "restore", "--dest", str(dest), "--as-of-run", "missing-run", "only"),
     )
     assert result.exit_code != 0
@@ -1281,7 +1290,7 @@ def test_restore_reports_pending_archive_pack(fake_crypto, repo: tuple[Path, Pat
     source, _, config = repo
     (source / "cold.txt").write_text("cold")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
     statuses = iter(["cold", "pending"])
@@ -1289,9 +1298,9 @@ def test_restore_reports_pending_archive_pack(fake_crypto, repo: tuple[Path, Pat
     def fake_restore_status(self, key: str) -> str:
         return next(statuses)
 
-    monkeypatch.setattr(deepkeep.LocalBackend, "restore_status", fake_restore_status)
+    monkeypatch.setattr(storage_ops.LocalBackend, "restore_status", fake_restore_status)
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "cold"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "cold"))
     assert result.exit_code == 0, result.output
     assert "check     finished" in result.output
     assert "requesting restore finished" in result.output
@@ -1302,12 +1311,12 @@ def test_restore_reports_already_pending_archive_pack(fake_crypto, repo: tuple[P
     source, _, config = repo
     (source / "cold.txt").write_text("cold")
     runner = CliRunner()
-    result = runner.invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = runner.invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
 
-    monkeypatch.setattr(deepkeep.LocalBackend, "restore_status", lambda self, key: "pending")
+    monkeypatch.setattr(storage_ops.LocalBackend, "restore_status", lambda self, key: "pending")
     dest = tmp_path / "restore"
-    result = runner.invoke(deepkeep.cli, cli_args(config, "restore", "--dest", str(dest), "cold"))
+    result = runner.invoke(commands.cli, cli_args(config, "restore", "--dest", str(dest), "cold"))
     assert result.exit_code == 0, result.output
     assert "restore already pending finished" in result.output
     assert "requesting restore finished" not in result.output
@@ -1319,10 +1328,10 @@ def test_cli_reports_deepkeep_errors_cleanly(fake_crypto, repo: tuple[Path, Path
     (source / "file.txt").write_text("x")
 
     def fail_backup(*args, **kwargs):
-        raise deepkeep.DeepKeepError("command failed with exit code 1\nstderr:\nAccessDenied")
+        raise common.DeepKeepError("command failed with exit code 1\nstderr:\nAccessDenied")
 
-    monkeypatch.setattr(deepkeep, "backup_source", fail_backup)
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    monkeypatch.setattr(commands, "backup_source", fail_backup)
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code != 0
     assert "Error: command failed with exit code 1" in result.output
     assert "AccessDenied" in result.output
@@ -1333,12 +1342,11 @@ def test_backup_marks_run_failed_when_snapshot_errors(fake_crypto, repo: tuple[P
     source, _, config = repo
     (source / "fail.txt").write_text("data")
     monkeypatch.setattr(
-        deepkeep,
-        "snapshot_catalog",
-        lambda *args, **kwargs: (_ for _ in ()).throw(deepkeep.DeepKeepError("catalog snapshot failed\nstderr:\nboom")),
+        backup_ops, "snapshot_catalog",
+        lambda *args, **kwargs: (_ for _ in ()).throw(common.DeepKeepError("catalog snapshot failed\nstderr:\nboom")),
     )
 
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code != 0
     assert "pack 1/1" in result.output
     assert " u " in result.output
@@ -1353,12 +1361,11 @@ def test_backup_marks_run_failed_when_quick_check_errors(fake_crypto, repo: tupl
     source, _, config = repo
     (source / "fail.txt").write_text("data")
     monkeypatch.setattr(
-        deepkeep,
-        "quick_validate_catalog",
-        lambda db: (_ for _ in ()).throw(deepkeep.DeepKeepError("catalog quick check failed\ncorruption")),
+        backup_ops, "quick_validate_catalog",
+        lambda db: (_ for _ in ()).throw(common.DeepKeepError("catalog quick check failed\ncorruption")),
     )
 
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code != 0
     assert "catalog quick check failed" in result.output
     row = db_rows(config, "SELECT status, notes FROM backup_runs ORDER BY started_at DESC")[0]
@@ -1368,17 +1375,17 @@ def test_backup_marks_run_failed_when_quick_check_errors(fake_crypto, repo: tupl
 
 def test_new_backup_marks_stale_running_rows_failed(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, _, config = repo
-    config_data = deepkeep.load_config(config)
-    db = deepkeep.connect_db(config_data)
+    config_data = config_module.load_config(config)
+    db = catalog_db.connect_db(config_data)
     db.execute(
         "INSERT INTO backup_runs(run_id, started_at, machine, source_path, status) VALUES (?, ?, ?, ?, ?)",
         ("stale123", "2026-04-09T03:17:38Z", "LIONLAP", "/tmp/source", "RUNNING"),
     )
     db.commit()
-    deepkeep.close_db(db)
+    catalog_db.close_db(db)
 
     (source / "fresh.txt").write_text("fresh")
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     stale = db_rows(config, "SELECT status, notes FROM backup_runs WHERE run_id = 'stale123'")[0]
     assert stale[0] == "FAILED"
@@ -1387,8 +1394,8 @@ def test_new_backup_marks_stale_running_rows_failed(fake_crypto, repo: tuple[Pat
 
 def test_new_backup_marks_stale_running_rows_partial_when_committed_packs_exist(fake_crypto, repo: tuple[Path, Path, Path]) -> None:
     source, _, config = repo
-    config_data = deepkeep.load_config(config)
-    db = deepkeep.connect_db(config_data)
+    config_data = config_module.load_config(config)
+    db = catalog_db.connect_db(config_data)
     db.execute(
         "INSERT INTO backup_runs(run_id, started_at, machine, source_path, status) VALUES (?, ?, ?, ?, ?)",
         ("partial123", "2026-04-09T03:17:38Z", "LIONLAP", "/tmp/source", "RUNNING"),
@@ -1398,10 +1405,10 @@ def test_new_backup_marks_stale_running_rows_partial_when_committed_packs_exist(
         ("pack123", "packs/2026/04/pack-pack123.tar.age", "2026-04-09T03:18:00Z", "off", "age", 1, "partial123"),
     )
     db.commit()
-    deepkeep.close_db(db)
+    catalog_db.close_db(db)
 
     (source / "fresh.txt").write_text("fresh")
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code == 0, result.output
     stale = db_rows(config, "SELECT status, notes FROM backup_runs WHERE run_id = 'partial123'")[0]
     assert stale[0] == "PARTIAL"
@@ -1411,8 +1418,8 @@ def test_new_backup_marks_stale_running_rows_partial_when_committed_packs_exist(
 def test_backup_reports_failed_stage(fake_crypto, repo: tuple[Path, Path, Path], monkeypatch) -> None:
     source, _, config = repo
     (source / "oops.txt").write_text("oops")
-    monkeypatch.setattr(deepkeep, "encrypt_file", lambda src, dest, cfg: (_ for _ in ()).throw(deepkeep.DeepKeepError("nope")))
-    result = CliRunner().invoke(deepkeep.cli, cli_args(config, "backup", str(source)))
+    monkeypatch.setattr(crypto, "encrypt_file", lambda src, dest, cfg: (_ for _ in ()).throw(common.DeepKeepError("nope")))
+    result = CliRunner().invoke(commands.cli, cli_args(config, "backup", str(source)))
     assert result.exit_code != 0
     assert "pack 1/1" in result.output
     assert "encrypt" in result.output
@@ -1424,7 +1431,7 @@ def test_cli_uses_deepkeep_config_env_var(fake_crypto, repo: tuple[Path, Path, P
     (source / "env.txt").write_text("env")
     monkeypatch.setenv("DEEPKEEP_CONFIG", str(config))
 
-    result = CliRunner().invoke(deepkeep.cli, ["backup", str(source)])
+    result = CliRunner().invoke(commands.cli, ["backup", str(source)])
     assert result.exit_code == 0, result.output
     row = db_rows(config, "SELECT files_new FROM backup_runs ORDER BY started_at DESC")[0]
     assert row[0] == 1

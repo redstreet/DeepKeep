@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-import prepare_takeout as prep
+from deepkeep import takeout as prep
+from deepkeep import takeout_cli, takeout_progress
 
 
 def put(root: Path, name: str, data: bytes) -> Path:
@@ -56,7 +57,7 @@ def test_passes_preview_and_apply(roots, matching_exif):
     runner = CliRunner()
     args = [str(takeout), str(phone)]
 
-    preview = runner.invoke(prep.main, args)
+    preview = runner.invoke(takeout_cli.main, args)
     assert preview.exit_code == 0, preview.output
     lines = preview.stdout
     assert lines.index("REMOVE Album/photo.jpg.json") < lines.index("REMOVE Album/nested/photo.jpg")
@@ -69,7 +70,7 @@ def test_passes_preview_and_apply(roots, matching_exif):
     assert set(root.rglob("*")) == old_paths
     assert inventory(phone) == old_phone
 
-    result = runner.invoke(prep.main, [*args, "--apply"])
+    result = runner.invoke(takeout_cli.main, [*args, "--apply"])
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines()[1:] == preview.stdout.splitlines()[1:]
     assert inventory(root) == {
@@ -82,7 +83,7 @@ def test_passes_preview_and_apply(roots, matching_exif):
     }
     assert not any((root / name).exists() for name in ("Album", "Sidecars only", "Motion album"))
     assert inventory(phone) == old_phone
-    repeat = runner.invoke(prep.main, args)
+    repeat = runner.invoke(takeout_cli.main, args)
     assert not any(f"  {verb} " in repeat.output for verb in ("ADD", "REPLACE", "REMOVE", "RMDIR"))
 
 
@@ -96,7 +97,7 @@ def test_reports_ambiguous_names_and_ignores_symlinks(roots, monkeypatch):
     (takeout / "symlink.jpg").symlink_to(secret)
     (takeout / "linked-album").symlink_to(secret.parent, target_is_directory=True)
     put(phone, "DCIM/symlink.jpg", b"would replace a symlink")
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--apply"])
+    result = CliRunner().invoke(takeout_cli.main, [str(takeout), str(phone), "--apply"])
     assert result.exit_code == 0, result.output
     assert "ambiguous filename" in result.output
     assert "destination is occupied" in result.output
@@ -110,13 +111,13 @@ def test_refuses_overlapping_inputs(roots):
     takeout, _ = roots
     phone = takeout / "DCIM"
     phone.mkdir()
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--apply"])
+    result = CliRunner().invoke(takeout_cli.main, [str(takeout), str(phone), "--apply"])
     assert result.exit_code != 0
     assert "separate directories" in result.output
 
 
 def test_list_stages_without_directories():
-    result = CliRunner().invoke(prep.main, ["--list"])
+    result = CliRunner().invoke(takeout_cli.main, ["--list"])
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == list(prep.STAGES.values())
     assert not result.stderr
@@ -125,7 +126,7 @@ def test_list_stages_without_directories():
 @pytest.mark.parametrize("value", ["", "0", "7", "1,,2", "1,x"])
 def test_rejects_invalid_skip(roots, value):
     takeout, phone = roots
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--skip", value])
+    result = CliRunner().invoke(takeout_cli.main, [str(takeout), str(phone), "--skip", value])
     assert result.exit_code == 2
     assert "comma-separated stage numbers" in result.output
 
@@ -144,7 +145,7 @@ def test_skip_early_stages_preserves_files_and_scans_only_needed_media(roots, mo
         return digest(path, advance)
 
     monkeypatch.setattr(prep, "digest_file", check_digest)
-    result = CliRunner().invoke(prep.main, [
+    result = CliRunner().invoke(takeout_cli.main, [
         str(takeout), str(phone), "--skip", "1, 2,3,5", "--apply",
     ])
     assert result.exit_code == 0, result.output
@@ -206,8 +207,8 @@ def test_status_precedes_hashing_and_apply(roots, monkeypatch, matching_exif):
 
     monkeypatch.setattr(prep.Console, "print", record_status)
     monkeypatch.setattr(prep, "digest_file", checked_digest)
-    monkeypatch.setattr(prep, "apply_action", checked_apply)
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--apply"])
+    monkeypatch.setattr(takeout_cli, "apply_action", checked_apply)
+    result = CliRunner().invoke(takeout_cli.main, [str(takeout), str(phone), "--apply"])
     assert result.exit_code == 0, result.output
     assert "REPLACE Photos from 2026/photo.jpg" in result.stdout
     assert "Hashing" not in result.stdout
@@ -237,7 +238,7 @@ def test_android_keeps_takeout_when_replacement_rule_fails(roots, monkeypatch, d
         return result
 
     monkeypatch.setattr(prep, "read_create_dates", dates)
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--skip", "1,2,3,4,6", "--apply"])
+    result = CliRunner().invoke(takeout_cli.main, [str(takeout), str(phone), "--skip", "1,2,3,4,6", "--apply"])
     assert result.exit_code == 0, result.output
     assert reason in result.stdout
     assert target.read_bytes() == b"small"
@@ -305,17 +306,17 @@ def test_same_name_exif_dedupe(roots, monkeypatch, other_date, other_data, remov
     monkeypatch.setattr(prep, "read_create_dates", lambda paths: {p: dates[p] for p in paths if p in dates})
     runner = CliRunner()
     args = [str(takeout), str(phone)]
-    preview = runner.invoke(prep.main, args)
+    preview = runner.invoke(takeout_cli.main, args)
     assert preview.exit_code == 0, preview.output
     assert ("same filename and EXIF CreateDate" in preview.stdout) == removed
     assert small.exists()
     assert preview.stdout.index("Deduplicate album media") < preview.stdout.index("by EXIF date")
     assert preview.stdout.index("by EXIF date") < preview.stdout.index("Remove embedded motion videos")
-    applied = runner.invoke(prep.main, [*args, "--apply"])
+    applied = runner.invoke(takeout_cli.main, [*args, "--apply"])
     assert applied.exit_code == 0, applied.output
     assert small.exists() != removed
     assert other.read_bytes() == other_data
-    repeated = runner.invoke(prep.main, [*args, "--apply"])
+    repeated = runner.invoke(takeout_cli.main, [*args, "--apply"])
     assert repeated.exit_code == 0, repeated.output
     assert "  REMOVE " not in repeated.stdout
 
@@ -350,7 +351,7 @@ def test_android_replaces_mp4_with_matching_quicktime_date(roots, monkeypatch):
         return prep.subprocess.CompletedProcess(args, 0, json.dumps(records), "")
 
     monkeypatch.setattr(prep.subprocess, "run", read)
-    result = CliRunner().invoke(prep.main, [str(takeout), str(phone), "--skip", "1,2,3,4,6", "--apply"])
+    result = CliRunner().invoke(takeout_cli.main, [str(takeout), str(phone), "--skip", "1,2,3,4,6", "--apply"])
     assert result.exit_code == 0, result.output
     assert "matching QuickTime CreateDate" in result.stdout
     assert target.read_bytes() == source.read_bytes() == b"larger video"

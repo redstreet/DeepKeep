@@ -1,6 +1,6 @@
 # DeepKeep
 
-DeepKeep is a simple, single-script, archival backup system for photos and
+DeepKeep is a simple archival backup system for photos and
 videos. It dedupes files and groups them into encrypted packs for archival storage.
 
 My primary goal was to use it to dedupe, encrypt, and backup photos/videos to Amazon S3
@@ -129,6 +129,27 @@ python -m pytest -q
 
 The suite substitutes local test doubles for encryption and AWS calls. You can
 run it without AWS credentials, `age`, or `pass`.
+
+For the local upgrade tests, use a Git checkout that includes the pre-refactor
+commit and install `age` and `age-plugin-batchpass`. The tests skip when those
+prerequisites are unavailable. They run both CLI generations against a temporary
+local archive with real encryption and a test passphrase.
+
+```bash
+python -m pytest -q tests/test_upgrade_local.py
+```
+
+## Code Layout
+
+Run `deepkeep.py` and `prepare_takeout.py` alongside the `deepkeep/` package.
+The launcher scripts delegate to Click commands in `cli.py` and `takeout_cli.py`.
+
+- Start with `backup.py`, `restore.py`, or `takeout.py` to debug a workflow.
+- `catalog.py` owns SQLite. `snapshots.py` uploads catalog copies.
+- `storage.py` handles backend I/O, `crypto.py` wraps encryption tools, and
+  `packs.py` reads and writes archive members.
+- `dedupe.py` contains the SHA-256 and Motion Photo comparisons shared by
+  backup and Takeout preparation.
 
 ## Encryption Setup
 
