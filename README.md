@@ -130,13 +130,19 @@ python -m pip install click PyYAML rich pytest
 python -m pytest -q
 ```
 
-The suite substitutes local test doubles for encryption and AWS calls. You can
-run it without AWS credentials, `age`, or `pass`.
+Most tests use local doubles for encryption and AWS. The encrypted CLI tests
+run against a temporary local archive with a test passphrase. They skip unless
+POSIX, `age`, and `age-plugin-batchpass` are available. Neither group needs AWS
+credentials or `pass`.
 
-For the local upgrade tests, use a Git checkout that includes the pre-refactor
-commit and install `age` and `age-plugin-batchpass`. The tests skip when those
-prerequisites are unavailable. They run both CLI generations against a temporary
-local archive with real encryption and a test passphrase.
+Run the current-version backup, verification, and restore round trip with:
+
+```bash
+python -m pytest -q tests/test_backup_local.py
+```
+
+The upgrade tests also require Git and the pre-refactor commit in your local
+history. They exercise both CLI versions against the same archive:
 
 ```bash
 python -m pytest -q tests/test_upgrade_local.py

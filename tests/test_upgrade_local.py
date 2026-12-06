@@ -9,16 +9,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "e22cedb25c5505bfce8f5c16f646ccddbcbfa71b"
 
 
 @pytest.fixture
-def archive(tmp_path, monkeypatch):
-    if os.name != "posix" or not all(shutil.which(tool) for tool in ("age", "age-plugin-batchpass", "git")):
-        pytest.skip("local upgrade test requires POSIX, git, age, and age-plugin-batchpass")
+def archive(tmp_path, local_archive):
+    run, source, backend, catalog = local_archive
+    if not shutil.which("git"):
+        pytest.skip("local upgrade test requires git")
     baseline = subprocess.run(
         ["git", "show", f"{BASELINE}:deepkeep.py"], cwd=ROOT, capture_output=True, check=False
     )
@@ -26,28 +26,6 @@ def archive(tmp_path, monkeypatch):
         pytest.skip("pre-refactor commit is unavailable in this checkout")
     old = tmp_path / "old-deepkeep.py"
     old.write_bytes(baseline.stdout)
-    tools = tmp_path / "bin"
-    tools.mkdir()
-    password = tools / "pass"
-    password.write_text("#!/bin/sh\nprintf '%s\\n' 'local-upgrade-test-only'\n")
-    password.chmod(0o700)
-    # Any accidental invocation of AWS must fail locally.
-    aws = tools / "aws"
-    aws.write_text("#!/bin/sh\nexit 99\n")
-    aws.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
-    source = tmp_path / "source"
-    source.mkdir()
-    backend = tmp_path / "backend"
-    catalog = tmp_path / "catalog.sqlite"
-    config = tmp_path / "deepkeep.yaml"
-    config.write_text(yaml.safe_dump({
-        "backend": {"type": "local", "root": str(backend)},
-        "catalog_path": str(catalog),
-        "work_root": str(tmp_path / "work"),
-        "pack_size_mb": 1,
-        "age_pass_entry": "test",
-    }))
 
     def invoke(*args, legacy=False, interrupted=False):
         launcher = old if legacy else ROOT / "deepkeep.py"
@@ -63,10 +41,7 @@ def archive(tmp_path, monkeypatch):
                 "ns['cli']()\n",
                 str(launcher),
             ]
-        result = subprocess.run(
-            [*command, "--config", str(config), *map(str, args)],
-            cwd=tmp_path, text=True, capture_output=True, check=False, timeout=120,
-        )
+        result = run(*args, command=command)
         if interrupted:
             assert result.returncode != 0 and "simulated interrupted upload" in result.stdout + result.stderr
         else:
