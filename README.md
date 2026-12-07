@@ -12,6 +12,8 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
 
 ## Features
 
+### Deduplication
+
 - **Whole-file deduplication.** Scans files in a deterministic order and stores
   each unique SHA-256 once. The catalog tracks distinct paths with the same content.
 - **Motion Photo deduplication.** When a standalone `.MP` exactly matches the
@@ -20,12 +22,20 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
   from new backups. The JPEG's own metadata is retained. `backup --dry-run` shows
   the files omitted and estimated payload savings. Previously archived clips
   and sidecars remain restorable.
+
+### Archive Storage
+
 - **Efficient pack uploads.** Groups new files into tar packs with a configurable
   target size, cutting per-object upload overhead. Files stay whole, so large files
   can push a pack past its target.
 - **Portable encrypted archives.** Packs are standard tar archives encrypted with
   `age` using a passphrase from `pass` via `age-plugin-batchpass`. Each pack includes
   a `MANIFEST.json` with paths, sizes, timestamps, and checksums.
+- **Local or S3 storage.** Use a filesystem directory or S3 via the AWS CLI, including
+  Glacier Deep Archive. Each catalog is bound to one backend configuration for backup writes.
+
+### Catalog and Recovery
+
 - **Local catalog and backend recovery.** A SQLite catalog, gzip-compressed at rest,
   tracks files, packs, backup runs, and version history. Browse it in tables or
   plaintext. Successful backups upload an encrypted latest copy and add a historical
@@ -35,8 +45,9 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
 - **Resumable backups.** Rerunning an interrupted backup retries uploads for locally
   staged encrypted packs and commits packs already marked as uploaded. Committed
   content is deduplicated on the next scan.
-- **Local or S3 storage.** Use a filesystem directory or S3 via the AWS CLI, including
-  Glacier Deep Archive. Each catalog is bound to one backend configuration for backup writes.
+
+### Restore and Verification
+
 - **Selective and historical restores.** Restore by path prefix, across the full catalog,
   or as of a backup run. Restores preserve modification times where possible and skip
   existing files by default. Duplicate paths can be hardlinked on Linux and become
@@ -48,6 +59,17 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
   and `verify-pack` provide on-demand catalog and checksum checks. `backup --dry-run`
   reports estimated files, bytes, and packs without writing to the archive. Backup
   and restore show progress and timing.
+
+## Your First Backup
+
+1. Install the [prerequisites](#prerequisites) and create a passphrase entry as
+   shown in [Encryption Setup](#encryption-setup).
+2. Create `deepkeep.yaml` in the repo root from the [local backend example](#local-backend-example).
+   Put the catalog, staging directory, and archive outside the source directory.
+3. From the repo root, run `python3 deepkeep.py backup /path/to/source`. Add
+   `--dry-run` to preview without writing anything.
+
+For S3 instead, follow the [First S3 Backup Checklist](#first-s3-backup-checklist).
 
 ## Prerequisites
 
