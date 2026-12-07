@@ -10,6 +10,14 @@ A fundamental design goal is to keep the output format so simple that if this sc
 were to disappear or be rendered unusable, it would take you virtually no more than a
 couple basic unix tools (`tar`, and `age` for encryption) to restore your backups.
 
+## Is DeepKeep for You?
+
+DeepKeep is for encrypted, deduplicated archives you expect to restore
+occasionally, not for real-time sync. It requires `age`,
+`age-plugin-batchpass`, and `pass`, and each catalog writes to one storage
+backend. Choose local storage for immediate access or S3 Glacier Deep Archive
+if you can wait for retrieval.
+
 ## Features
 
 ### Deduplication
@@ -60,331 +68,74 @@ couple basic unix tools (`tar`, and `age` for encryption) to restore your backup
   reports estimated files, bytes, and packs without writing to the archive. Backup
   and restore show progress and timing.
 
+## See It in Action
+
+This local backup scans two copies of the same file, stores the content once,
+and keeps both paths in the catalog.
+
+**Back up a folder**
+
+```text
+$ python3 deepkeep.py backup /path/to/source
+Started: 2026-12-07 08:21:08 UTC
+pack 1/1      b 00:00 e 00:00 u 00:00
+                    Backup Summary
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━┓
+┃ Outcome                       ┃ Files ┃ Source size ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━┩
+│ Source scanned                │     2 │  176.00 KiB │
+├───────────────────────────────┼───────┼─────────────┤
+│ Backed up                     │     1 │   88.00 KiB │
+│ Whole-file duplicates         │     1 │   88.00 KiB │
+│ Motion Photo clips omitted    │     0 │    0.00 KiB │
+│ Motion Photo sidecars omitted │     0 │    0.00 KiB │
+└───────────────────────────────┴───────┴─────────────┘
+Payload avoided: 88.00 KiB (50.0%)
+Packs used: 1
+Sizes are logical file bytes before packing and encryption.
+Completed: 2026-12-07 08:21:09 UTC  total time taken for backup: 00:01
+```
+
+**Browse the catalog**
+
+```text
+$ python3 deepkeep.py catalog files
+                                 Catalog Files
+┏━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┓
+┃ Path           ┃   Size ┃ Modified             ┃ Pack         ┃ Run          ┃
+┡━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━┩
+│ album/lake.jpg │ 90,112 │ 2026-08-07 18:00:00  │ 10773f2b1caa │ aebd7d0e12fd │
+│                │        │ UTC                  │              │              │
+│ trips/lake.jpg │ 90,112 │ 2026-08-07 18:00:00  │ 10773f2b1caa │              │
+│                │        │ UTC                  │              │              │
+└────────────────┴────────┴──────────────────────┴──────────────┴──────────────┘
+```
+
+**See what lands in S3**
+
+Illustrative S3 listing using the local run's object keys and sizes. No AWS
+upload was made for this example.
+
+```text
+$ aws s3 ls s3://my-backups/deepkeep/ --recursive
+2026-12-07 08:21:09       1906 deepkeep/catalog/latest.sqlite.gz.age
+2026-12-07 08:21:09       1906 deepkeep/catalog/snapshots/catalog-20261207T082108Z.sqlite.gz.age
+2026-12-07 08:21:08     102598 deepkeep/packs/2026/12/pack-10773f2b1caa.tar.age
+```
+
 ## Your First Backup
 
-1. Install the [prerequisites](#prerequisites) and create a passphrase entry as
-   shown in [Encryption Setup](#encryption-setup).
-2. Create `deepkeep.yaml` in the repo root from the [local backend example](#local-backend-example).
-   Put the catalog, staging directory, and archive outside the source directory.
+1. Install the [prerequisites](docs/USER-GUIDE.md#prerequisites) and
+   [set up your encryption passphrase](docs/USER-GUIDE.md#encryption-setup).
+2. Create `deepkeep.yaml` in the repo root from the [local backend example](docs/USER-GUIDE.md#local-backend-example).
+   Keep the catalog, staging directory, and archive outside the source directory.
 3. From the repo root, run `python3 deepkeep.py backup /path/to/source`. Add
    `--dry-run` to preview without writing anything.
 
-For S3 instead, follow the [First S3 Backup Checklist](#first-s3-backup-checklist).
-
-## Prerequisites
-
-Required tools:
-
-- Python 3.12+
-- `pass`
-- `age`
-- `age-plugin-batchpass`
-- AWS CLI if you use the S3 backend (a local filesystem backend is available for
-  testing)
-
-Install Python dependencies:
-
-```bash
-python3 -m pip install click PyYAML rich
-```
-
-For command config selection:
-
-- use `--config /path/to/deepkeep.yaml` on the main command, or
-- set `DEEPKEEP_CONFIG=/path/to/deepkeep.yaml`
-
-If neither is set, DeepKeep defaults to `deepkeep.yaml` in the current directory.
-
-## Running Tests
-
-From the repository root, use Python 3.12 or later.
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install click PyYAML rich pytest
-python -m pytest -q
-```
-
-Most tests use local doubles for encryption and AWS. The encrypted CLI tests
-run against a temporary local archive with a test passphrase. They skip unless
-POSIX, `age`, and `age-plugin-batchpass` are available. Neither group needs AWS
-credentials or `pass`.
-
-Run the current-version backup, verification, and restore round trip with:
-
-```bash
-python -m pytest -q tests/test_backup_local.py
-```
-
-The upgrade tests also require Git and the pre-refactor commit in your local
-history. They exercise both CLI versions against the same archive:
-
-```bash
-python -m pytest -q tests/test_upgrade_local.py
-```
-
-## Code Layout
-
-Run `deepkeep.py` alongside the `deepkeep/` package. The launcher delegates to
-Click commands in `cli.py`.
-
-- Start with `backup.py` or `restore.py` to debug a workflow.
-- `catalog.py` owns SQLite. `snapshots.py` uploads catalog copies.
-- `storage.py` handles backend I/O, `crypto.py` wraps encryption tools, and
-  `packs.py` reads and writes archive members.
-- `dedupe.py` contains the SHA-256 and Motion Photo comparisons.
-
-## Encryption Setup
-
-DeepKeep uses `pass` plus `age-plugin-batchpass` for non-interactive passphrase encryption.
-
-Create a pass entry:
-
-```bash
-pass insert backups/deepkeep
-```
-
-Your YAML config should reference that entry:
-
-```yaml
-age_pass_entry: backups/deepkeep
-```
-
-DeepKeep reads the first line of that pass entry and sets `AGE_PASSPHRASE_FD` internally for the `age` subprocess. You do not need to export `AGE_PASSPHRASE_FD` yourself.
-
-## Backend Selection
-
-DeepKeep allows exactly one backend in the YAML config.
-
-```yaml
-backend:
-  type: s3
-  bucket: my-backups
-  prefix: deepkeep
-  storage_class: DEEP_ARCHIVE
-  glacier_restore_tier: Bulk
-  glacier_restore_days: 5
-```
-
-The first real backup binds the catalog to that exact backend config. If you later
-change the backend block for the same catalog, `backup` will fail instead of writing to
-a different target.
-
-## Local Backend Example
-
-```yaml
-catalog_path: /path/to/catalog.sqlite
-pack_size_mb: 512
-age_pass_entry: backups/deepkeep
-work_root: /path/to/work
-
-backend:
-  type: local
-  root: /path/to/local-storage
-```
-
-## S3 Backend Example
-
-```yaml
-catalog_path: /path/to/catalog.sqlite
-pack_size_mb: 512
-age_pass_entry: backups/deepkeep
-work_root: /path/to/work
-
-backend:
-  type: s3
-  bucket: my-backups
-  prefix: deepkeep
-  storage_class: DEEP_ARCHIVE
-  glacier_restore_tier: Bulk
-  glacier_restore_days: 5
-```
-
-Field notes:
-
-- `catalog_path`: path to the local catalog; the file contents may be gzip-compressed even if the name does not end in `.gz`
-- `pack_size_mb`: minimum pack target size
-- `age_pass_entry`: `pass` entry holding the encryption passphrase
-- `work_root`: local staging directory for in-progress packs
-- `backend.type`: `local` or `s3`
-- `root`: local backend storage root
-- `bucket`: S3 bucket name
-- `prefix`: object prefix inside the bucket
-- `storage_class`: S3 storage class used for uploads
-- `glacier_restore_tier`: retrieval tier DeepKeep requests for archived S3 restores; default `Bulk`
-- `glacier_restore_days`: number of days the temporary restored copy stays available in S3; default `5`
-
-## AWS Authentication
-
-DeepKeep does not implement separate S3 authentication logic. It shells out to the AWS
-CLI, so it uses whatever credentials the AWS CLI is already using.
-
-Any normal AWS CLI auth setup works, for example:
-
-- `aws configure`
-- `~/.aws/credentials`
-- `~/.aws/config`
-- environment variables like `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_PROFILE`
-- IAM role credentials on an AWS machine
-
-Before running DeepKeep against S3, verify AWS CLI auth:
-
-```bash
-aws sts get-caller-identity
-```
-
-If that works in your shell, DeepKeep should be able to use the same credentials.
-
-## Must I Create The Bucket First?
-
-Yes.
-
-DeepKeep does not create buckets. The current S3 backend only performs object operations
-such as upload, download, listing, and object metadata lookups.
-
-Create the bucket ahead of time.
-
-Example for `us-east-1`:
-
-```bash
-aws s3api create-bucket --bucket my-backups --region us-east-1
-```
-
-Example for another region like `us-west-2`:
-
-```bash
-aws s3api create-bucket \
-  --bucket my-backups \
-  --region us-west-2 \
-  --create-bucket-configuration LocationConstraint=us-west-2
-```
-
-## First S3 Backup Checklist
-
-1. Confirm AWS auth:
-
-```bash
-aws sts get-caller-identity
-```
-
-2. Confirm the bucket exists:
-
-```bash
-aws s3 ls
-```
-
-3. Create a config file, for example `deepkeep.yaml`:
-
-```yaml
-catalog_path: /absolute/path/to/catalog.sqlite
-pack_size_mb: 512
-age_pass_entry: backups/deepkeep
-work_root: /absolute/path/to/work
-
-backend:
-  type: s3
-  bucket: my-backups
-  prefix: deepkeep
-  storage_class: STANDARD
-```
-
-4. Run a backup:
-
-```bash
-deepkeep.py --config deepkeep.yaml backup /path/to/source
-```
-
-5. Inspect uploaded objects:
-
-```bash
-aws s3 ls s3://my-backups/deepkeep/ --recursive
-```
-
-## Recommended First S3 Test
-
-For your first live S3 run, use:
-
-```yaml
-storage_class: STANDARD
-```
-
-Once upload/list/download behavior is working, switch to:
-
-```yaml
-storage_class: DEEP_ARCHIVE
-```
-
-This avoids Glacier restore complexity while you are still validating basic connectivity and object layout.
-
-## Current Storage Layout
-
-DeepKeep stores objects like this:
-
-```text
-packs/YYYY/MM/pack-<id>.tar.age
-catalog/latest.sqlite.gz.age
-catalog/snapshots/catalog-<timestamp>.sqlite.gz.age
-```
-
-Notes:
-
-- `catalog/latest.sqlite.gz.age` is uploaded on every successful backup
-- historical catalog snapshots are uploaded at most once per week
-- catalog uploads are compressed with gzip before age encryption
-- under the current implementation, catalog objects use the same backend and storage class as pack objects
-
-## Commands
-
-Backup:
-
-```bash
-deepkeep.py --config deepkeep.yaml backup /path/to/source
-```
-
-Restore a prefix:
-
-```bash
-deepkeep.py --config deepkeep.yaml restore --dest /restore/path photos/2024/
-```
-
-Restore everything:
-
-```bash
-deepkeep.py --config deepkeep.yaml restore --dest /restore/path --all
-```
-
-Disable Linux hardlink optimization during restore:
-
-```bash
-deepkeep.py --config deepkeep.yaml restore --dest /restore/path --all --no-hardlinks
-```
-
-Verify a pack:
-
-```bash
-deepkeep.py --config deepkeep.yaml verify-pack <pack_id>
-```
-
-Rebuild the local catalog from stored packs:
-
-```bash
-deepkeep.py --config deepkeep.yaml rebuild-catalog
-```
-
-Browse the catalog:
-
-```bash
-deepkeep.py --config deepkeep.yaml catalog
-deepkeep.py --config deepkeep.yaml catalog runs
-deepkeep.py --config deepkeep.yaml catalog files --prefix photos/
-deepkeep.py --config deepkeep.yaml catalog --plaintext
-```
-
-## Current Limitations
-
-- The S3 backend currently targets real AWS via the AWS CLI.
-- Custom S3 endpoints such as MinIO or LocalStack are not yet supported.
-- The bucket must already exist.
-- If you use `DEEP_ARCHIVE`, catalog snapshots are also uploaded with that same storage class under the current implementation.
-- Glacier restore behavior exists, but first-time S3 bring-up is easier with `STANDARD`.
+## Documentation
+
+- [User Guide](docs/USER-GUIDE.md): configuration, backup, restore, and catalog recovery
+- [S3 Setup](docs/S3.md): credentials, bucket, and first S3 backup
+- [Glacier Restore Guide](docs/RESTORE.md): request and download archived packs
+- [FAQ](docs/FAQ.md)
+- [Development Guide](docs/DEVELOPMENT.md): tests and code layout
