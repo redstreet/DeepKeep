@@ -73,52 +73,6 @@ For command config selection:
 
 If neither is set, DeepKeep defaults to `deepkeep.yaml` in the current directory.
 
-## Preparing an Upload Set
-
-`prepare_upload_set.py` prepares a set of files you can copy to a Pixel 5
-for upload to Google Photos. From the repository root:
-
-```bash
-python prepare_upload_set.py /path/to/Takeout /path/to/Android
-python prepare_upload_set.py /path/to/Takeout /path/to/Android --apply
-```
-
-The first command previews each change and its reason. `--apply` modifies the
-Takeout Google Photos tree in place. The Android tree is read-only input.
-
-1. Remove metadata sidecars (`.json`, `.xmp`, and `.aae`). Keep the original
-   Takeout ZIPs if you want to preserve the exported metadata.
-2. Remove SHA-256 duplicates from albums, preferring `Photos from YYYY` copies.
-   Unique album files stay in place.
-3. For photos with the same exact filename and EXIF `CreateDate`, remove smaller
-   copies. Matching also checks subseconds and timezone offsets when recorded.
-   Photos with missing dates or tied sizes are kept. This step uses `exiftool`
-   when same-name photos remain after SHA-256 deduplication.
-4. Remove standalone `.MP` files that exactly match the tail of their companion
-   `.MP.jpg`. The report lists unmatched `.MP` files.
-5. Replace a unique same-name Takeout file only when the Android file is larger
-   and both have matching creation dates. Photos use EXIF `CreateDate`, including
-   recorded subseconds and offsets. Videos use QuickTime `CreateDate`. This uses
-   file size as a proxy for resolution and requires
-   `exiftool` for larger candidates. Copy Android-only media into the Google
-   Photos root and report additions, ambiguous names, and skipped replacements.
-   This stage uses metadata and staged file sizes to check copies without hashing.
-
-The command removes empty album directories and lists those that still contain
-files. It requires Python, Click, and Rich. Progress goes to stderr, with
-live counters in a terminal and plain stage messages when redirected. The
-action report stays on stdout.
-
-Use an existing empty directory outside Takeout as the Android argument to run
-the cleanup passes alone. You can rerun preview or apply. Each run plans from the
-current files, so Android additions can become eligible for cleanup on a later
-run.
-
-Run `python prepare_upload_set.py --list` to see the numbered stages. Use
-`--skip 1,2` with either preview or `--apply` to skip sidecar removal and
-album deduplication. Stage 6 is the final empty-album cleanup. Cleanup at the
-end of stage 2 is part of stage 2.
-
 ## Running Tests
 
 From the repository root, use Python 3.12 or later.
@@ -150,16 +104,14 @@ python -m pytest -q tests/test_upgrade_local.py
 
 ## Code Layout
 
-Run `deepkeep.py` and `prepare_upload_set.py` alongside the `deepkeep/` package.
-The launchers delegate to Click commands in `cli.py` and `upload_set_cli.py`.
-The old `prepare_takeout.py` launcher remains an alias.
+Run `deepkeep.py` alongside the `deepkeep/` package. The launcher delegates to
+Click commands in `cli.py`.
 
-- Start with `backup.py`, `restore.py`, or `upload_set.py` to debug a workflow.
+- Start with `backup.py` or `restore.py` to debug a workflow.
 - `catalog.py` owns SQLite. `snapshots.py` uploads catalog copies.
 - `storage.py` handles backend I/O, `crypto.py` wraps encryption tools, and
   `packs.py` reads and writes archive members.
-- `dedupe.py` contains the SHA-256 and Motion Photo comparisons shared by
-  backup and Takeout preparation.
+- `dedupe.py` contains the SHA-256 and Motion Photo comparisons.
 
 ## Encryption Setup
 
